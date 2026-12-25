@@ -1,0 +1,9 @@
+FaceSwapApp/Models/*.mlmodelc/
+FaceSwapApp/Models/*.mlmodel
+Tools/downloads/
+Tools/build/
+.venv/
+build/
+*.xcodeproj/
+xcuserdata/
+DerivedData/
