@@ -1,0 +1,63 @@
+name: Build unsigned IPA
+
+# Builds FaceSwapApp-unsigned.ipa on a GitHub-hosted Mac runner.
+# Push this project to a GitHub repo, then run this workflow from the
+# Actions tab (or push to main). Download the FaceSwapApp-unsigned-ipa
+# artifact and install it with AltStore / SideStore / Sideloadly, which
+# sign it with your Apple ID. No Mac and no paid developer account needed.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: Tools/requirements.txt
+
+      - name: Cache downloaded models
+        uses: actions/cache@v4
+        with:
+          path: Tools/downloads
+          key: insightface-models-v1
+
+      - name: Convert CoreML models
+        run: |
+          pip install -r Tools/requirements.txt
+          python Tools/convert_models.py
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Archive (unsigned)
+        run: |
+          xcodebuild -project FaceSwapApp.xcodeproj -scheme FaceSwapApp \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -archivePath build/FaceSwapApp.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/FaceSwapApp.xcarchive/Products/Applications/FaceSwapApp.app build/Payload/
+          cd build && zip -qry FaceSwapApp-unsigned.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: FaceSwapApp-unsigned-ipa
+          path: build/FaceSwapApp-unsigned.ipa
