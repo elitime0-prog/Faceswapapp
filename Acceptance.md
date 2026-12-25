@@ -35,3 +35,7 @@ ticked blind — run the README steps to close them out.
       `.gitignore` excludes `FaceSwapApp/Models/*.mlmodelc`;
       `Tools/models.lock` is committed and rewritten by the script with
       the sha256 of each generated .mlmodel.
+
+Build log: run #1 failed during model-conversion package install;
+requirements were trimmed to packages actually used. Run #2 was
+cancelled by GitHub before a macOS runner was assigned (capacity).
