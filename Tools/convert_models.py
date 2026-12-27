@@ -57,8 +57,8 @@ BUFFALO_L_URL = "https://github.com/deepinsight/insightface/releases/download/v0
 # so try the known locations in order. Override with INSWAPPER_URL if needed.
 INSWAPPER_URLS = [
     os.environ.get("INSWAPPER_URL", ""),
-    "https://huggingface.co/deepinsight/inswapper/resolve/main/inswapper_128.onnx",
-    "https://github.com/facefusion/facefusion-assets/releases/download/models/inswapper_128.onnx",
+    "https://github.com/deepinsight/insightface/releases/download/v0.7/inswapper_128.onnx",
+    "https://github.com/deepinsight/insightface/releases/download/model-zoo/inswapper_128.onnx",
 ]
 
 
@@ -223,7 +223,8 @@ def convert_to_coreml(onnx_path: Path, name: str,
         compute_precision=ct.precision.FLOAT16,
         minimum_deployment_target=ct.target.iOS16,
     )
-    mlmodel_path = BUILD / f"{name}.mlmodel"
+    # mlprogram models must be saved as .mlpackage bundles, not .mlmodel.
+    mlmodel_path = BUILD / f"{name}.mlpackage"
     mlmodel.save(str(mlmodel_path))
     return mlmodel_path
 
@@ -289,7 +290,7 @@ def main() -> int:
         mlmodel_path = convert_to_coreml(prepared_onnx, name, inputs, outputs)
         installed = compile_and_install(mlmodel_path, name)
         digest = sha256_of(mlmodel_path)
-        lock_lines.append(f"{name}.mlmodel  sha256:{digest}")
+        lock_lines.append(f"{name}.mlpackage  sha256:{digest}")
         print(f"  {name}: {installed}  sha256:{digest}")
 
     LOCK_FILE.write_text("\n".join(lock_lines) + "\n")

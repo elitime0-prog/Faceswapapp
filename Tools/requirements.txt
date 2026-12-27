@@ -5,4 +5,5 @@ requests==2.32.3
 # Conversion path: coremltools 7.2 has no ONNX frontend, so
 # ONNX -> PyTorch (onnx2torch) -> CoreML (coremltools).
 torch==2.2.2
+torchvision==0.17.2
 onnx2torch==1.5.13
