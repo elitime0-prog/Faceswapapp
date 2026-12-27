@@ -11,11 +11,15 @@ final class ViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var outputURL: URL?
     @Published var savedToPhotos = false
+    @Published var statusMessage: String?
+    @Published var isImporting = false
 
-    private let pipeline = FacePipeline()
-
-    var isAlignOnlyMode: Bool { pipeline.isAlignOnlyMode }
-    var canRun: Bool { sourceImage != nil && videoURL != nil && !isRunning }
+    // Models are loaded lazily inside the detached run task: loading
+    // ~300 MB of CoreML models in init() froze the UI on a white screen.
+    var isAlignOnlyMode: Bool {
+        Bundle.main.url(forResource: "inswapper_128", withExtension: "mlmodelc") == nil
+    }
+    var canRun: Bool { sourceImage != nil && videoURL != nil && !isRunning && !isImporting }
 
     func run() {
         guard let sourceImage, let videoURL else { return }
@@ -24,16 +28,16 @@ final class ViewModel: ObservableObject {
         outputURL = nil
         savedToPhotos = false
         progress = 0
-        let pipeline = self.pipeline
+        statusMessage = "Loading models and starting…"
         Task {
             do {
-                let url = try await Task.detached(priority: .userInitiated) {
-                    try await pipeline.processVideo(source: sourceImage, videoURL: videoURL) { value in
-                        Task { @MainActor in self.progress = value }
-                    }
-                }.value
+                let url = try await Self.process(source: sourceImage, videoURL: videoURL) { value in
+                    self.progress = value
+                    self.statusMessage = "Swapping faces… \(Int(value * 100))%"
+                }
                 self.outputURL = url
                 self.progress = 1
+                self.statusMessage = "Done — preview below."
             } catch {
                 self.errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
@@ -48,15 +52,29 @@ final class ViewModel: ObservableObject {
         errorMessage = nil
         progress = 0
         defer { isRunning = false }
-        let pipeline = self.pipeline
-        let url = try await Task.detached(priority: .userInitiated) {
-            try await pipeline.processVideo(source: source, videoURL: videoURL) { value in
-                Task { @MainActor in self.progress = value }
-            }
-        }.value
+        let url = try await Self.process(source: source, videoURL: videoURL) { value in
+            self.progress = value
+        }
         outputURL = url
         progress = 1
         return url
+    }
+
+    /// Runs the pipeline off the main actor, throttling progress updates
+    /// to whole-percent changes so the UI is not flooded per frame.
+    private static func process(source: UIImage, videoURL: URL,
+                                onProgress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let pipeline = FacePipeline()
+            var lastPercent = -1
+            return try await pipeline.processVideo(source: source, videoURL: videoURL) { value in
+                let percent = Int(value * 100)
+                if percent != lastPercent {
+                    lastPercent = percent
+                    Task { @MainActor in onProgress(value) }
+                }
+            }
+        }.value
     }
 
     func saveToPhotos() {

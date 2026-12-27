@@ -10,6 +10,7 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
+          ScrollView {
             VStack(spacing: 20) {
                 if let errorMessage = viewModel.errorMessage {
                     Text(errorMessage)
@@ -85,17 +86,38 @@ struct ContentView: View {
                     .disabled(viewModel.savedToPhotos)
                 }
 
-                Spacer()
+                if let status = viewModel.statusMessage {
+                    Text(status)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if viewModel.isImporting {
+                    ProgressView("Importing video…")
+                }
             }
             .padding()
+          }
             .navigationTitle("FaceSwap")
             .onChange(of: sourceItem) { item in
                 guard let item else { return }
                 Task {
                     if let data = try? await item.loadTransferable(type: Data.self),
                        let image = UIImage(data: data) {
-                        viewModel.sourceImage = image
+                        // Downscale huge photos so display and detection stay fast.
+                        let maxSide: CGFloat = 1024
+                        let scale = min(1, maxSide / max(image.size.width, image.size.height))
+                        if scale < 1,
+                           let thumb = await image.preparingThumbnail(
+                               of: CGSize(width: image.size.width * scale,
+                                          height: image.size.height * scale)) {
+                            viewModel.sourceImage = thumb
+                        } else {
+                            viewModel.sourceImage = image
+                        }
                         viewModel.errorMessage = nil
+                        viewModel.statusMessage = "Source face loaded. Pick a target video, then tap Run face swap."
                     }
                 }
             }
@@ -104,17 +126,34 @@ struct ContentView: View {
                 switch result {
                 case .success(let url):
                     // Copy out of the security-scoped location so the
-                    // pipeline can read it for the whole run.
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    let destination = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("target-\(UUID().uuidString)-\(url.lastPathComponent)")
-                    do {
-                        try FileManager.default.copyItem(at: url, to: destination)
-                        viewModel.videoURL = destination
-                        viewModel.errorMessage = nil
-                    } catch {
-                        viewModel.errorMessage = "Could not import that video: \(error.localizedDescription)"
+                    // pipeline can read it for the whole run. Off the main
+                    // thread: a synchronous copy of a large video froze
+                    // the UI on a white screen.
+                    viewModel.isImporting = true
+                    viewModel.statusMessage = "Importing video…"
+                    Task {
+                        let result: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                            let scoped = url.startAccessingSecurityScopedResource()
+                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                            let destination = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("target-\(UUID().uuidString)-\(url.lastPathComponent)")
+                            do {
+                                try FileManager.default.copyItem(at: url, to: destination)
+                                return .success(destination)
+                            } catch {
+                                return .failure(error)
+                            }
+                        }.value
+                        viewModel.isImporting = false
+                        switch result {
+                        case .success(let destination):
+                            viewModel.videoURL = destination
+                            viewModel.errorMessage = nil
+                            viewModel.statusMessage = "Video loaded: \(destination.lastPathComponent). Pick a source face, then tap Run face swap."
+                        case .failure(let error):
+                            viewModel.errorMessage = "Could not import that video: \(error.localizedDescription)"
+                            viewModel.statusMessage = nil
+                        }
                     }
                 case .failure(let error):
                     viewModel.errorMessage = "Could not import that video: \(error.localizedDescription)"
