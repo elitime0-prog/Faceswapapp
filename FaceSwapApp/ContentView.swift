@@ -4,6 +4,21 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Where an imported video is copied so the pipeline can read it for the
+/// whole run. Chrome downloads can be named with just the resolution and
+/// no extension (e.g. "1280x720"), which greyed the file out in the
+/// picker and would leave AVFoundation unable to tell what container it
+/// is, so anything without a known video extension gets ".mp4" appended.
+func importedVideoDestination(for originalName: String) -> URL {
+    var destination = FileManager.default.temporaryDirectory
+        .appendingPathComponent("target-\(UUID().uuidString)-\(originalName)")
+    let knownVideoExtensions = ["mp4", "mov", "m4v", "avi", "mpg", "mpeg", "ts", "m2ts", "3gp", "3gpp"]
+    if !knownVideoExtensions.contains(destination.pathExtension.lowercased()) {
+        destination = destination.appendingPathExtension("mp4")
+    }
+    return destination
+}
+
 /// A video picked from the Photos library, copied into a temporary file
 /// the pipeline can read for the whole run.
 struct Movie: Transferable {
@@ -13,8 +28,7 @@ struct Movie: Transferable {
         FileRepresentation(contentType: .movie) { movie in
             SentTransferredFile(movie.url)
         } importing: { received in
-            let destination = FileManager.default.temporaryDirectory
-                .appendingPathComponent("target-\(UUID().uuidString)-\(received.file.lastPathComponent)")
+            let destination = importedVideoDestination(for: received.file.lastPathComponent)
             try FileManager.default.copyItem(at: received.file, to: destination)
             return Movie(url: destination)
         }
@@ -192,8 +206,7 @@ struct ContentView: View {
                         let result: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
                             let scoped = url.startAccessingSecurityScopedResource()
                             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                            let destination = FileManager.default.temporaryDirectory
-                                .appendingPathComponent("target-\(UUID().uuidString)-\(url.lastPathComponent)")
+                            let destination = importedVideoDestination(for: url.lastPathComponent)
                             do {
                                 try FileManager.default.copyItem(at: url, to: destination)
                                 return .success(destination)
