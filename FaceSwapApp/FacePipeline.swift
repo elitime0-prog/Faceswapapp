@@ -122,7 +122,7 @@ final class FacePipeline {
         guard let sourceBuffer = Self.pixelBuffer(from: source) else {
             throw PipelineError.noFaceInSource
         }
-        guard let sourceFace = try detect(frame: sourceBuffer)
+        guard let sourceFace = try detectWithFallbacks(frame: sourceBuffer)
             .max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height }) else {
             throw PipelineError.noFaceInSource
         }
@@ -235,7 +235,7 @@ final class FacePipeline {
     private func processFrame(_ frame: CVPixelBuffer,
                               sourceAligned128: CVPixelBuffer,
                               sourceEmbedding: [Float]?) throws -> CVPixelBuffer {
-        let faces = try detect(frame: frame)
+        let faces = try detectWithFallbacks(frame: frame)
         guard let face = faces.max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height }) else {
             return frame // 0 faces: copy frame unchanged
         }
@@ -252,7 +252,46 @@ final class FacePipeline {
 
     // MARK: - Detection (SCRFD, 640x640 letterboxed)
 
-    func detect(frame: CVPixelBuffer) throws -> [FaceDetection] {
+    /// Detection with fallbacks for faces that fill the whole frame.
+    /// SCRFD often misses a face with no margin around it (Eli's source
+    /// photo is all face), so when the plain pass finds nothing, retry
+    /// with the image shrunk into a padded canvas at progressively lower
+    /// score thresholds, mapping results back to frame coordinates.
+    func detectWithFallbacks(frame: CVPixelBuffer) throws -> [FaceDetection] {
+        let direct = try detect(frame: frame)
+        if !direct.isEmpty { return direct }
+
+        let width = CVPixelBufferGetWidth(frame)
+        let height = CVPixelBufferGetHeight(frame)
+        for (scale, threshold) in [(CGFloat(0.55), Float(0.4)),
+                                   (CGFloat(0.4), Float(0.3)),
+                                   (CGFloat(0.7), Float(0.2))] {
+            let transform = SimilarityTransform(
+                a: scale, b: 0,
+                tx: (CGFloat(width) - CGFloat(width) * scale) / 2,
+                ty: (CGFloat(height) - CGFloat(height) * scale) / 2)
+            let canvas = Self.warp(source: frame, transform: transform,
+                                   width: width, height: height)
+            let found = try detect(frame: canvas, threshold: threshold)
+            if !found.isEmpty {
+                let inverse = transform.inverse
+                return found.map { face in
+                    let topLeft = inverse.apply(face.bbox.origin)
+                    let bottomRight = inverse.apply(
+                        CGPoint(x: face.bbox.maxX, y: face.bbox.maxY))
+                    return FaceDetection(
+                        bbox: CGRect(x: topLeft.x, y: topLeft.y,
+                                     width: bottomRight.x - topLeft.x,
+                                     height: bottomRight.y - topLeft.y),
+                        keypoints: face.keypoints.map { inverse.apply($0) },
+                        score: face.score)
+                }
+            }
+        }
+        return []
+    }
+
+    func detect(frame: CVPixelBuffer, threshold: Float = 0.5) throws -> [FaceDetection] {
         guard let scrfd else { throw PipelineError.modelMissing("SCRFD.mlmodelc") }
         let inputSize = 640
         let frameW = CGFloat(CVPixelBufferGetWidth(frame))
@@ -301,7 +340,7 @@ final class FacePipeline {
         }
 
         var detections: [FaceDetection] = []
-        for i in anchors.indices where scores[i] >= 0.5 {
+        for i in anchors.indices where scores[i] >= threshold {
             let (center, stride) = anchors[i]
             let x1 = center.x - CGFloat(bboxes[i * 4 + 0]) * stride
             let y1 = center.y - CGFloat(bboxes[i * 4 + 1]) * stride
