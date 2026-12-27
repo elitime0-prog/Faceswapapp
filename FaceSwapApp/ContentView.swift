@@ -1,11 +1,30 @@
 import AVKit
+import CoreTransferable
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// A video picked from the Photos library, copied into a temporary file
+/// the pipeline can read for the whole run.
+struct Movie: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("target-\(UUID().uuidString)-\(received.file.lastPathComponent)")
+            try FileManager.default.copyItem(at: received.file, to: destination)
+            return Movie(url: destination)
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var viewModel = ViewModel()
     @State private var sourceItem: PhotosPickerItem?
+    @State private var videoItem: PhotosPickerItem?
     @State private var showingVideoImporter = false
 
     var body: some View {
@@ -43,15 +62,25 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(viewModel.isRunning)
 
-                Button {
-                    showingVideoImporter = true
-                } label: {
+                // Pick from Photos first: that is where iPhone videos live.
+                // The old build only opened Files, so a video in the Photos
+                // library could not be picked at all.
+                PhotosPicker(selection: $videoItem, matching: .videos) {
                     Label(viewModel.videoURL == nil ? "Pick target video" : "Target: \(viewModel.videoURL!.lastPathComponent)",
                           systemImage: "video")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isRunning)
+                .disabled(viewModel.isRunning || viewModel.isImporting)
+
+                Button {
+                    showingVideoImporter = true
+                } label: {
+                    Label("Pick video from Files instead", systemImage: "folder")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isRunning || viewModel.isImporting)
 
                 if viewModel.isRunning || viewModel.progress > 0 {
                     ProgressView(value: viewModel.progress) {
@@ -121,8 +150,32 @@ struct ContentView: View {
                     }
                 }
             }
+            .onChange(of: videoItem) { item in
+                guard let item else { return }
+                viewModel.isImporting = true
+                viewModel.errorMessage = nil
+                viewModel.statusMessage = "Importing video…"
+                Task {
+                    do {
+                        if let movie = try await item.loadTransferable(type: Movie.self) {
+                            viewModel.videoURL = movie.url
+                            viewModel.errorMessage = nil
+                            viewModel.statusMessage = "Video loaded: \(movie.url.lastPathComponent). Pick a source face, then tap Run face swap."
+                        } else {
+                            viewModel.errorMessage = "Could not import that video. Try a different clip, or pick it from Files instead."
+                            viewModel.statusMessage = nil
+                        }
+                    } catch {
+                        viewModel.errorMessage = "Could not import that video: \(error.localizedDescription)"
+                        viewModel.statusMessage = nil
+                    }
+                    viewModel.isImporting = false
+                    // Clear the selection so the same video can be picked again.
+                    videoItem = nil
+                }
+            }
             .fileImporter(isPresented: $showingVideoImporter,
-                          allowedContentTypes: [.movie, .mpeg4Movie, .quickTimeMovie]) { result in
+                          allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie]) { result in
                 switch result {
                 case .success(let url):
                     // Copy out of the security-scoped location so the
