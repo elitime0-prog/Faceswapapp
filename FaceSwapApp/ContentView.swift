@@ -174,8 +174,12 @@ struct ContentView: View {
                     videoItem = nil
                 }
             }
+            // Allow any file here: Eli's video file was greyed out by the
+            // movie-type filter, so tapping it did nothing at all. If the
+            // picked file is not a readable video, the import/run errors
+            // below say so instead of the picker silently ignoring taps.
             .fileImporter(isPresented: $showingVideoImporter,
-                          allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie]) { result in
+                          allowedContentTypes: [.data]) { result in
                 switch result {
                 case .success(let url):
                     // Copy out of the security-scoped location so the
