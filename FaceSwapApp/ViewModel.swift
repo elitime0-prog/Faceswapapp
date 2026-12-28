@@ -21,6 +21,22 @@ final class ViewModel: ObservableObject {
     }
     var canRun: Bool { sourceImage != nil && videoURL != nil && !isRunning && !isImporting }
 
+    /// Immediate Apple Vision check when the source photo is picked, so
+    /// face identification is confirmed before Run is ever tapped.
+    func checkSourceFace() {
+        guard let sourceImage else { return }
+        statusMessage = "Checking the source photo for a face…"
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                FacePipeline.quickSourceFaceCheck(image: sourceImage)
+            }.value
+            guard self.sourceImage === sourceImage else { return }
+            self.statusMessage = found
+                ? "Face found in the source photo. Pick a target video, then tap Run face swap."
+                : "Apple Vision could not confirm a face in that photo. The backup detectors and the all-face fallback will still run when you tap Run face swap."
+        }
+    }
+
     func run() {
         guard let sourceImage, let videoURL else { return }
         isRunning = true
@@ -33,7 +49,8 @@ final class ViewModel: ObservableObject {
             do {
                 let url = try await Self.process(source: sourceImage, videoURL: videoURL) { value in
                     self.progress = value
-                    self.statusMessage = "Swapping faces… \(Int(value * 100))%"
+                } onStatus: { message in
+                    self.statusMessage = message
                 }
                 self.outputURL = url
                 self.progress = 1
@@ -63,17 +80,20 @@ final class ViewModel: ObservableObject {
     /// Runs the pipeline off the main actor, throttling progress updates
     /// to whole-percent changes so the UI is not flooded per frame.
     private static func process(source: UIImage, videoURL: URL,
-                                onProgress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+                                onProgress: @escaping @MainActor (Double) -> Void,
+                                onStatus: @escaping @MainActor (String) -> Void = { _ in }) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
             let pipeline = FacePipeline()
             var lastPercent = -1
-            return try await pipeline.processVideo(source: source, videoURL: videoURL) { value in
+            return try await pipeline.processVideo(source: source, videoURL: videoURL, progress: { value in
                 let percent = Int(value * 100)
                 if percent != lastPercent {
                     lastPercent = percent
                     Task { @MainActor in onProgress(value) }
                 }
-            }
+            }, status: { message in
+                Task { @MainActor in onStatus(message) }
+            })
         }.value
     }
 

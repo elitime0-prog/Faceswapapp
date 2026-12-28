@@ -195,7 +195,8 @@ def prepare_inswapper(source: Path) -> Path:
 
 def convert_to_coreml(onnx_path: Path, name: str,
                       inputs: list[tuple[str, tuple[int, ...]]],
-                      outputs: list[str]) -> Path:
+                      outputs: list[str],
+                      precision: str = "float16") -> Path:
     """ONNX -> PyTorch (onnx2torch) -> CoreML mlprogram, float16."""
     import coremltools as ct
     import torch
@@ -214,19 +215,99 @@ def convert_to_coreml(onnx_path: Path, name: str,
         raise SystemExit(f"{name}: expected {len(outputs)} outputs, traced model "
                          f"produced {len(traced_outputs)}")
 
-    print(f"  converting {name}: PyTorch -> CoreML (float16)")
+    print(f"  converting {name}: PyTorch -> CoreML ({precision})")
     mlmodel = ct.convert(
         traced,
         inputs=[ct.TensorType(name=input_name, shape=shape) for input_name, shape in inputs],
         outputs=[ct.TensorType(name=output_name) for output_name in outputs],
         convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
+        compute_precision=(ct.precision.FLOAT32 if precision == "float32"
+                           else ct.precision.FLOAT16),
         minimum_deployment_target=ct.target.iOS16,
     )
     # mlprogram models must be saved as .mlpackage bundles, not .mlmodel.
     mlmodel_path = BUILD / f"{name}.mlpackage"
     mlmodel.save(str(mlmodel_path))
     return mlmodel_path
+
+
+TEST_IMAGE_URLS = {
+    "test-group.jpg": "https://raw.githubusercontent.com/deepinsight/insightface/master/python-package/insightface/data/images/t1.jpg",
+    "test-all-face.png": "https://raw.githubusercontent.com/deepinsight/insightface/master/python-package/insightface/data/images/Tom_Hanks_54745.png",
+}
+
+
+def _letterboxed(image, shrink: float = 1.0):
+    """Mirror FacePipeline.swift: optional shrink into padding, then
+    letterbox to 640x640, RGB, (x - 127.5) / 128."""
+    import numpy as np
+    from PIL import Image
+
+    if shrink != 1.0:
+        canvas = Image.new("RGB", image.size, (0, 0, 0))
+        small = image.resize((int(image.width * shrink), int(image.height * shrink)))
+        canvas.paste(small, ((image.width - small.width) // 2,
+                             (image.height - small.height) // 2))
+        image = canvas
+    scale = min(640 / image.width, 640 / image.height)
+    resized = image.resize((round(image.width * scale), round(image.height * scale)))
+    canvas = Image.new("RGB", (640, 640), (0, 0, 0))
+    canvas.paste(resized, ((640 - resized.width) // 2, (640 - resized.height) // 2))
+    array = (np.asarray(canvas).astype(np.float32) - 127.5) / 128.0
+    return np.transpose(array, (2, 0, 1))[None]
+
+
+def validate_coreml(mlmodel_path: Path, name: str) -> None:
+    """Run the converted CoreML model on the CI Mac before it ships.
+
+    A model that converts but predicts garbage is exactly the failure
+    Eli kept hitting on-device; catching it here means the build fails
+    in CI instead of on his phone. macOS only (coremltools prediction).
+    """
+    if sys.platform != "darwin":
+        print(f"  skipping CoreML validation for {name} (not macOS)")
+        return
+    import coremltools as ct
+    import numpy as np
+
+    print(f"  validating {name} CoreML predictions")
+    model = ct.models.MLModel(str(mlmodel_path))
+    if name == "SCRFD":
+        from PIL import Image
+
+        for filename, url in TEST_IMAGE_URLS.items():
+            download(url, DOWNLOADS / filename)
+        group = Image.open(DOWNLOADS / "test-group.jpg").convert("RGB")
+        out = model.predict({"input": _letterboxed(group)})
+        best = float(np.asarray(out["score"]).max())
+        print(f"    SCRFD group photo best score {best:.3f}")
+        if best < 0.5:
+            raise SystemExit(f"SCRFD validation failed: group photo best score {best:.3f} < 0.5")
+        all_face = Image.open(DOWNLOADS / "test-all-face.png").convert("RGB")
+        out = model.predict({"input": _letterboxed(all_face, shrink=0.55)})
+        best = float(np.asarray(out["score"]).max())
+        print(f"    SCRFD all-face padded best score {best:.3f}")
+        if best < 0.5:
+            raise SystemExit(f"SCRFD validation failed: all-face padded best score {best:.3f} < 0.5")
+    elif name == "ArcFace":
+        out = model.predict({"input": np.zeros((1, 3, 112, 112), dtype=np.float32)})
+        embedding = np.asarray(out["embedding"]).flatten()
+        norm = float(np.linalg.norm(embedding))
+        print(f"    ArcFace embedding dim {embedding.size} norm {norm:.3f}")
+        if embedding.size != 512 or not np.isfinite(embedding).all() or norm == 0:
+            raise SystemExit("ArcFace validation failed: bad embedding")
+    elif name == "inswapper_128":
+        source = np.zeros((1, 512), dtype=np.float32)
+        source[0, 0] = 1.0
+        out = model.predict({
+            "target": np.zeros((1, 3, 128, 128), dtype=np.float32),
+            "source": source,
+        })
+        output = np.asarray(out["output"])
+        print(f"    inswapper output shape {output.shape} "
+              f"min {output.min():.3f} max {output.max():.3f}")
+        if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
+            raise SystemExit("inswapper_128 validation failed: bad output")
 
 
 def compile_and_install(mlmodel_path: Path, name: str) -> Path:
@@ -276,18 +357,21 @@ def main() -> int:
         raise SystemExit(f"buffalo_l.zip did not contain det_10g.onnx / w600k_r50.onnx "
                          f"(looked in {buffalo_dir})")
 
+    # SCRFD in float32: it is small (17 MB) and detection precision is
+    # the thing that kept failing; the big models stay float16.
     jobs = [
         ("SCRFD", prepare_scrfd(det),
-         [("input", (1, 3, 640, 640))], ["score", "bbox", "kps"]),
+         [("input", (1, 3, 640, 640))], ["score", "bbox", "kps"], "float32"),
         ("ArcFace", prepare_arcface(rec),
-         [("input", (1, 3, 112, 112))], ["embedding"]),
+         [("input", (1, 3, 112, 112))], ["embedding"], "float16"),
         ("inswapper_128", prepare_inswapper(inswapper_onnx),
-         [("target", (1, 3, 128, 128)), ("source", (1, 512))], ["output"]),
+         [("target", (1, 3, 128, 128)), ("source", (1, 512))], ["output"], "float16"),
     ]
 
     lock_lines = []
-    for name, prepared_onnx, inputs, outputs in jobs:
-        mlmodel_path = convert_to_coreml(prepared_onnx, name, inputs, outputs)
+    for name, prepared_onnx, inputs, outputs, precision in jobs:
+        mlmodel_path = convert_to_coreml(prepared_onnx, name, inputs, outputs, precision)
+        validate_coreml(mlmodel_path, name)
         installed = compile_and_install(mlmodel_path, name)
         digest = sha256_of(mlmodel_path)
         lock_lines.append(f"{name}.mlpackage  sha256:{digest}")

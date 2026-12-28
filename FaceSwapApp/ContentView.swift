@@ -46,7 +46,7 @@ struct ContentView: View {
         NavigationStack {
           ScrollView {
             VStack(spacing: 20) {
-                Text("Build 11")
+                Text("Build 12")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -168,7 +168,7 @@ struct ContentView: View {
                             viewModel.sourceImage = image
                         }
                         viewModel.errorMessage = nil
-                        viewModel.statusMessage = "Source face loaded. Pick a target video, then tap Run face swap."
+                        viewModel.checkSourceFace()
                     }
                 }
             }

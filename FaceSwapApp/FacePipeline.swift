@@ -3,11 +3,45 @@ import CoreML
 import CoreVideo
 import Foundation
 import UIKit
+import Vision
 
 struct FaceDetection {
     let bbox: CGRect
     let keypoints: [CGPoint] // left eye, right eye, nose, left mouth, right mouth
     let score: Float
+    var method: String = "SCRFD"
+}
+
+/// General affine transform: x' = a*x + c*y + tx, y' = b*x + d*y + ty.
+/// Used to bake a video track's preferredTransform into its frames so
+/// detection always sees the video the way it will be displayed.
+struct AffineTransform {
+    var a: CGFloat
+    var b: CGFloat
+    var c: CGFloat
+    var d: CGFloat
+    var tx: CGFloat
+    var ty: CGFloat
+
+    var inverse: AffineTransform {
+        let determinant = a * d - b * c
+        guard abs(determinant) > 0.000001 else {
+            return AffineTransform(a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0)
+        }
+        let ia = d / determinant
+        let ib = -b / determinant
+        let ic = -c / determinant
+        let id = a / determinant
+        return AffineTransform(
+            a: ia, b: ib, c: ic, d: id,
+            tx: -(ia * tx + ic * ty),
+            ty: -(ib * tx + id * ty))
+    }
+
+    func apply(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: a * point.x + c * point.y + tx,
+                y: b * point.x + d * point.y + ty)
+    }
 }
 
 enum PipelineError: LocalizedError {
@@ -114,7 +148,10 @@ final class FacePipeline {
             return nil
         }
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        // CPU+GPU rather than .all: the Neural Engine path is one more
+        // place a converted model can silently misbehave, and these
+        // models run fine without it.
+        config.computeUnits = .cpuAndGPU
         return try? MLModel(contentsOf: url, configuration: config)
     }
 
@@ -122,19 +159,26 @@ final class FacePipeline {
 
     func processVideo(source: UIImage,
                       videoURL: URL,
-                      progress: @escaping (Double) -> Void) async throws -> URL {
+                      progress: @escaping (Double) -> Void,
+                      status: @escaping (String) -> Void = { _ in }) async throws -> URL {
         guard let sourceBuffer = Self.pixelBuffer(from: source) else {
             throw PipelineError.noFaceInSource("could not read the photo pixels")
         }
         lastBestScore = 0
-        guard let sourceFace = try detectWithFallbacks(frame: sourceBuffer)
+        // allowManual: Eli's source photo is all face. If every detector
+        // still misses it, fall back to template-proportion keypoints for
+        // a frame-filling face instead of refusing to run.
+        guard let sourceFace = try detectWithFallbacks(frame: sourceBuffer,
+                                                       exhaustive: true,
+                                                       allowManual: true)
             .max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height }) else {
             throw PipelineError.noFaceInSource(
                 "best score \(String(format: "%.3f", lastBestScore)), photo \(CVPixelBufferGetWidth(sourceBuffer))x\(CVPixelBufferGetHeight(sourceBuffer))")
         }
+        status("Source face found (\(sourceFace.method)). Swapping faces…")
         let sourceAligned128 = align(frame: sourceBuffer, keypoints: sourceFace.keypoints, size: 128)
         var sourceEmbedding: [Float]? = nil
-        if inswapper != nil {
+        if inswapper != nil && arcFace != nil {
             sourceEmbedding = try embedding(forAligned112: align(frame: sourceBuffer,
                                                                  keypoints: sourceFace.keypoints,
                                                                  size: 112))
@@ -151,11 +195,30 @@ final class FacePipeline {
         let nominalFrameRate = try await videoTrack.load(.nominalFrameRate)
         let fps = nominalFrameRate > 0 ? Double(nominalFrameRate) : 30
         let totalFrames = max(1, Int(duration.seconds * fps))
-        let width = Int(naturalSize.width)
-        let height = Int(naturalSize.height)
+        // Bake the track's preferredTransform into the frames: a portrait
+        // phone/Chrome video is often stored landscape with a rotation
+        // flag, and detectors cannot see a sideways face. Processing and
+        // writing in display orientation removes that whole failure class.
+        let displayRect = CGRect(origin: .zero, size: naturalSize)
+            .applying(preferredTransform).standardized
+        var width = Int(displayRect.width.rounded())
+        var height = Int(displayRect.height.rounded())
+        width -= width % 2 // H.264 wants even dimensions
+        height -= height % 2
         guard width > 0, height > 0 else {
             throw PipelineError.invalidVideo("zero-size video track")
         }
+        let orientationTransform = AffineTransform(
+            a: preferredTransform.a, b: preferredTransform.b,
+            c: preferredTransform.c, d: preferredTransform.d,
+            tx: preferredTransform.tx - displayRect.minX,
+            ty: preferredTransform.ty - displayRect.minY)
+        let needsOrientationWarp = abs(preferredTransform.a - 1) > 0.001
+            || abs(preferredTransform.d - 1) > 0.001
+            || abs(preferredTransform.b) > 0.001
+            || abs(preferredTransform.c) > 0.001
+            || Int(naturalSize.width) != width
+            || Int(naturalSize.height) != height
 
         let reader = try AVAssetReader(asset: asset)
         let readerOutput = AVAssetReaderTrackOutput(
@@ -182,7 +245,8 @@ final class FacePipeline {
             ],
         ])
         writerInput.expectsMediaDataInRealTime = false
-        writerInput.transform = preferredTransform
+        // Frames are already in display orientation (see above).
+        writerInput.transform = .identity
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: writerInput,
             sourcePixelBufferAttributes: [
@@ -205,12 +269,42 @@ final class FacePipeline {
         writer.startSession(atSourceTime: .zero)
 
         var frameIndex = 0
+        var swappedFrames = 0
+        var lastTargetFace: FaceDetection? = nil
+        var framesSinceFace = 0
+        var firstPresentationTime: CMTime? = nil
         while let sample = readerOutput.copyNextSampleBuffer() {
-            guard let frame = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let presentationTime = CMSampleBufferGetPresentationTimeStamp(sample)
-            let processed = try processFrame(frame,
-                                             sourceAligned128: sourceAligned128,
-                                             sourceEmbedding: sourceEmbedding)
+            guard let rawFrame = CMSampleBufferGetImageBuffer(sample) else { continue }
+            let frame = needsOrientationWarp
+                ? Self.warp(source: rawFrame, affine: orientationTransform,
+                            width: width, height: height)
+                : rawFrame
+            let rawPresentationTime = CMSampleBufferGetPresentationTimeStamp(sample)
+            if firstPresentationTime == nil { firstPresentationTime = rawPresentationTime }
+            let presentationTime = CMTimeSubtract(rawPresentationTime,
+                                                  firstPresentationTime ?? .zero)
+            // Exhaustive detector retries are expensive per frame; run
+            // them on the first frame and periodically, and reuse the
+            // last face briefly when a frame's detection flickers.
+            let exhaustive = frameIndex == 0 || frameIndex % 30 == 0
+            let (processed, didSwap) = try processFrame(
+                frame,
+                sourceAligned128: sourceAligned128,
+                sourceEmbedding: sourceEmbedding,
+                exhaustive: exhaustive,
+                lastFace: framesSinceFace < 15 ? lastTargetFace : nil)
+            if didSwap {
+                swappedFrames += 1
+                if swappedFrames == 1 {
+                    status("Target face found. Swapping faces…")
+                }
+            }
+            if let detected = lastDetectedFace {
+                lastTargetFace = detected
+                framesSinceFace = 0
+            } else {
+                framesSinceFace += 1
+            }
             while !writerInput.isReadyForMoreMediaData {
                 if writer.status == .failed {
                     throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer failed")
@@ -234,16 +328,75 @@ final class FacePipeline {
         guard writer.status == .completed else {
             throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer did not complete")
         }
+        guard swappedFrames > 0 else {
+            throw PipelineError.processingFailed(
+                "no face was found in the target video, so nothing was swapped. Try a clip where a face is clearly visible.")
+        }
+        status("Swapped \(swappedFrames) of \(frameIndex) frames. Finishing the video…")
+        let finalURL = await Self.muxAudio(videoURL: outputURL, originalAsset: asset)
         progress(1)
-        return outputURL
+        return finalURL
+    }
+
+    /// Most recent target-frame detection, for temporal fallback.
+    private var lastDetectedFace: FaceDetection?
+
+    /// Copy the original video's audio track onto the swapped video.
+    /// Returns the silent video unchanged if there is no audio or the
+    /// mux fails, so audio can never break a finished swap.
+    private static func muxAudio(videoURL: URL, originalAsset: AVAsset) async -> URL {
+        do {
+            let swappedAsset = AVURLAsset(url: videoURL)
+            let swappedTracks = try await swappedAsset.load(.tracks)
+            let originalTracks = try await originalAsset.load(.tracks)
+            guard let videoTrack = swappedTracks.first(where: { $0.mediaType == .video }),
+                  let audioTrack = originalTracks.first(where: { $0.mediaType == .audio }) else {
+                return videoURL
+            }
+            let videoDuration = try await swappedAsset.load(.duration)
+            let audioDuration = try await originalAsset.load(.duration)
+            let duration = CMTimeMinimum(videoDuration, audioDuration)
+            guard duration.seconds > 0 else { return videoURL }
+
+            let composition = AVMutableComposition()
+            guard let compositionVideo = composition.addMutableTrack(
+                    withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+                  let compositionAudio = composition.addMutableTrack(
+                    withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                return videoURL
+            }
+            let range = CMTimeRange(start: .zero, duration: duration)
+            try compositionVideo.insertTimeRange(range, of: videoTrack, at: .zero)
+            try compositionAudio.insertTimeRange(range, of: audioTrack, at: .zero)
+
+            let muxedURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("faceswap-final-\(UUID().uuidString).mp4")
+            guard let export = AVAssetExportSession(
+                asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+                return videoURL
+            }
+            export.outputURL = muxedURL
+            export.outputFileType = .mp4
+            export.shouldOptimizeForNetworkUse = true
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                export.exportAsynchronously { continuation.resume() }
+            }
+            return export.status == .completed ? muxedURL : videoURL
+        } catch {
+            return videoURL
+        }
     }
 
     private func processFrame(_ frame: CVPixelBuffer,
                               sourceAligned128: CVPixelBuffer,
-                              sourceEmbedding: [Float]?) throws -> CVPixelBuffer {
-        let faces = try detectWithFallbacks(frame: frame)
-        guard let face = faces.max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height }) else {
-            return frame // 0 faces: copy frame unchanged
+                              sourceEmbedding: [Float]?,
+                              exhaustive: Bool,
+                              lastFace: FaceDetection?) throws -> (CVPixelBuffer, Bool) {
+        let faces = try detectWithFallbacks(frame: frame, exhaustive: exhaustive)
+        let detected = faces.max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height })
+        lastDetectedFace = detected
+        guard let face = detected ?? lastFace else {
+            return (frame, false) // 0 faces: copy frame unchanged
         }
         let transform = Self.alignmentTransform(keypoints: face.keypoints, size: 128)
         let swapped: CVPixelBuffer
@@ -253,70 +406,107 @@ final class FacePipeline {
         } else {
             swapped = sourceAligned128 // align-only fallback
         }
-        return paste(swapped: swapped, into: frame, transform: transform)
+        return (paste(swapped: swapped, into: frame, transform: transform), true)
     }
 
-    // MARK: - Detection (SCRFD, 640x640 letterboxed)
+    // MARK: - Detection (Apple Vision first, SCRFD backup, manual last resort)
 
-    /// Detection with fallbacks for faces that fill the whole frame.
-    /// SCRFD often misses a face with no margin around it (Eli's source
-    /// photo is all face), so when the plain pass finds nothing, retry
-    /// with the image shrunk into a padded canvas at progressively lower
-    /// score thresholds, mapping results back to frame coordinates.
-    func detectWithFallbacks(frame: CVPixelBuffer) throws -> [FaceDetection] {
-        let direct = try detect(frame: frame)
-        if !direct.isEmpty { return direct }
+    /// Face identification that does not depend on any single detector.
+    ///
+    /// Order matters and was chosen from local tests: a frame-filling
+    /// face scores ~0.04 on a direct SCRFD pass but 0.81-0.85 shrunk
+    /// into padding, while a low-threshold padded pass on an upside-down
+    /// face can return a bogus 0.22 "face" before rotation is tried.
+    /// So: Vision direct, SCRFD direct, padded retries at honest
+    /// thresholds, rotated retries, and only then the desperate
+    /// low-threshold pass. The source photo additionally gets a manual
+    /// all-face fallback so Run never refuses Eli's photo outright.
+    func detectWithFallbacks(frame: CVPixelBuffer,
+                             exhaustive: Bool = true,
+                             allowManual: Bool = false) throws -> [FaceDetection] {
+        let vision = Self.visionDetect(frame: frame)
+        if !vision.isEmpty { return vision }
 
-        let padded = try paddedDetect(frame: frame)
+        if scrfd != nil {
+            let direct = try detectSCRFD(frame: frame)
+            if !direct.isEmpty { return direct }
+        }
+
+        let padded = try paddedDetect(
+            frame: frame,
+            scales: [(0.55, 0.4), (0.4, 0.3), (0.7, 0.25)])
         if !padded.isEmpty { return padded }
 
-        // Rotated retries: a sideways or upside-down photo (EXIF
-        // orientation lost somewhere, or the photo itself is rotated)
-        // is invisible to SCRFD at any padding.
-        let width = CGFloat(CVPixelBufferGetWidth(frame))
-        let height = CGFloat(CVPixelBufferGetHeight(frame))
-        let rotations: [(transform: SimilarityTransform, canvasW: Int, canvasH: Int)] = [
-            // 90 degrees clockwise: (x, y) -> (height - y, x)
-            (SimilarityTransform(a: 0, b: 1, tx: height, ty: 0),
-             Int(height), Int(width)),
-            // 180 degrees: (x, y) -> (width - x, height - y)
-            (SimilarityTransform(a: -1, b: 0, tx: width, ty: height),
-             Int(width), Int(height)),
-            // 270 degrees clockwise: (x, y) -> (y, width - x)
-            (SimilarityTransform(a: 0, b: -1, tx: 0, ty: width),
-             Int(height), Int(width)),
-        ]
-        for rotation in rotations {
-            let canvas = Self.warp(source: frame, transform: rotation.transform,
-                                   width: rotation.canvasW, height: rotation.canvasH)
-            var found = try detect(frame: canvas, threshold: 0.4)
-            if found.isEmpty {
-                found = try paddedDetect(frame: canvas)
+        if exhaustive {
+            let rotated = try rotatedDetect(frame: frame)
+            if !rotated.isEmpty { return rotated }
+
+            if scrfd != nil {
+                let desperate = try paddedDetect(frame: frame, scales: [(0.5, 0.1)])
+                if !desperate.isEmpty { return desperate }
             }
-            if !found.isEmpty {
-                return Self.mapBack(found, through: rotation.transform.inverse)
-            }
+        }
+
+        if allowManual {
+            return [Self.manualAllFace(frame: frame)]
         }
         return []
     }
 
-    /// Shrink-into-padded-canvas retries at lower thresholds.
-    private func paddedDetect(frame: CVPixelBuffer) throws -> [FaceDetection] {
+    /// Shrink-into-padded-canvas retries (Vision, then SCRFD) for faces
+    /// that fill the whole frame with no margin around them.
+    private func paddedDetect(frame: CVPixelBuffer,
+                              scales: [(CGFloat, Float)]) throws -> [FaceDetection] {
         let width = CVPixelBufferGetWidth(frame)
         let height = CVPixelBufferGetHeight(frame)
-        for (scale, threshold) in [(CGFloat(0.55), Float(0.4)),
-                                   (CGFloat(0.4), Float(0.3)),
-                                   (CGFloat(0.7), Float(0.2)),
-                                   (CGFloat(0.5), Float(0.1))] {
+        for (scale, threshold) in scales {
             let transform = SimilarityTransform(
                 a: scale, b: 0,
                 tx: (CGFloat(width) - CGFloat(width) * scale) / 2,
                 ty: (CGFloat(height) - CGFloat(height) * scale) / 2)
             let canvas = Self.warp(source: frame, transform: transform,
                                    width: width, height: height)
-            let found = try detect(frame: canvas, threshold: threshold)
+            let vision = Self.visionDetect(frame: canvas)
+            if !vision.isEmpty {
+                return Self.mapBack(vision, through: transform.inverse, suffix: "padded")
+            }
+            if scrfd != nil {
+                let found = try detectSCRFD(frame: canvas, threshold: threshold)
+                if !found.isEmpty {
+                    return Self.mapBack(found, through: transform.inverse, suffix: "padded")
+                }
+            }
+        }
+        return []
+    }
+
+    /// Sideways / upside-down retries, for photos whose orientation was
+    /// lost or that are simply rotated.
+    private func rotatedDetect(frame: CVPixelBuffer) throws -> [FaceDetection] {
+        let width = CGFloat(CVPixelBufferGetWidth(frame))
+        let height = CGFloat(CVPixelBufferGetHeight(frame))
+        let rotations: [(transform: SimilarityTransform, canvasW: Int, canvasH: Int)] = [
+            (SimilarityTransform(a: 0, b: 1, tx: height - 1, ty: 0),
+             Int(height), Int(width)),
+            (SimilarityTransform(a: -1, b: 0, tx: width - 1, ty: height - 1),
+             Int(width), Int(height)),
+            (SimilarityTransform(a: 0, b: -1, tx: 0, ty: width - 1),
+             Int(height), Int(width)),
+        ]
+        for rotation in rotations {
+            let canvas = Self.warp(source: frame, transform: rotation.transform,
+                                   width: rotation.canvasW, height: rotation.canvasH)
+            var found = Self.visionDetect(frame: canvas)
+            if found.isEmpty && scrfd != nil {
+                found = try detectSCRFD(frame: canvas, threshold: 0.4)
+            }
+            if found.isEmpty {
+                found = try paddedDetect(frame: canvas,
+                                         scales: [(0.55, 0.4), (0.4, 0.3)])
+            }
             if !found.isEmpty {
-                return Self.mapBack(found, through: transform.inverse)
+                return Self.mapBack(found, through: rotation.transform.inverse,
+                                    suffix: "rotated")
             }
         }
         return []
@@ -324,7 +514,8 @@ final class FacePipeline {
 
     /// Map detections from a transformed canvas back to frame coordinates.
     private static func mapBack(_ faces: [FaceDetection],
-                                through inverse: SimilarityTransform) -> [FaceDetection] {
+                                through inverse: SimilarityTransform,
+                                suffix: String) -> [FaceDetection] {
         faces.map { face in
             let corners = [
                 CGPoint(x: face.bbox.minX, y: face.bbox.minY),
@@ -339,11 +530,130 @@ final class FacePipeline {
             return FaceDetection(
                 bbox: CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY),
                 keypoints: face.keypoints.map { inverse.apply($0) },
-                score: face.score)
+                score: face.score,
+                method: "\(face.method) \(suffix)")
         }
     }
 
-    func detect(frame: CVPixelBuffer, threshold: Float = 0.5) throws -> [FaceDetection] {
+    /// Apple Vision face landmarks. This is the primary detector: it is
+    /// Apple's own, runs on-device, and does not depend on the converted
+    /// SCRFD CoreML model behaving.
+    static func visionDetect(frame: CVPixelBuffer) -> [FaceDetection] {
+        let request = VNDetectFaceLandmarksRequest()
+        let handler = VNImageRequestHandler(cvPixelBuffer: frame,
+                                            orientation: .up,
+                                            options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return []
+        }
+        let width = CGFloat(CVPixelBufferGetWidth(frame))
+        let height = CGFloat(CVPixelBufferGetHeight(frame))
+        let observations = request.results ?? []
+        var faces: [FaceDetection] = []
+        for observation in observations {
+            let box = observation.boundingBox // normalized, origin bottom-left
+            let bbox = CGRect(x: box.minX * width,
+                              y: (1 - box.maxY) * height,
+                              width: box.width * width,
+                              height: box.height * height)
+            guard bbox.width > 8, bbox.height > 8 else { continue }
+
+            func convert(_ point: CGPoint) -> CGPoint {
+                // Landmark points are normalized within the bounding box,
+                // origin bottom-left.
+                CGPoint(x: (box.minX + point.x * box.width) * width,
+                        y: (1 - (box.minY + point.y * box.height)) * height)
+            }
+            func center(of region: VNFaceLandmarkRegion2D?) -> CGPoint? {
+                guard let region, !region.normalizedPoints.isEmpty else { return nil }
+                let points = region.normalizedPoints.map(convert)
+                return CGPoint(x: points.reduce(0) { $0 + $1.x } / CGFloat(points.count),
+                               y: points.reduce(0) { $0 + $1.y } / CGFloat(points.count))
+            }
+
+            let landmarks = observation.landmarks
+            var eyePoints = [center(of: landmarks?.leftEye),
+                             center(of: landmarks?.rightEye)].compactMap { $0 }
+            eyePoints.sort { $0.x < $1.x }
+            let nosePoint = center(of: landmarks?.nose)
+            var mouthCorners: [CGPoint] = []
+            if let lips = landmarks?.outerLips, !lips.normalizedPoints.isEmpty {
+                let points = lips.normalizedPoints.map(convert)
+                if let left = points.min(by: { $0.x < $1.x }),
+                   let right = points.max(by: { $0.x < $1.x }) {
+                    mouthCorners = [left, right]
+                }
+            }
+
+            let keypoints: [CGPoint]
+            if eyePoints.count == 2, let nosePoint, mouthCorners.count == 2 {
+                keypoints = [eyePoints[0], eyePoints[1], nosePoint,
+                             mouthCorners[0], mouthCorners[1]]
+            } else {
+                // Landmarks missing: synthesize from the bounding box
+                // using typical face proportions.
+                keypoints = [
+                    CGPoint(x: bbox.minX + bbox.width * 0.32,
+                            y: bbox.minY + bbox.height * 0.40),
+                    CGPoint(x: bbox.minX + bbox.width * 0.68,
+                            y: bbox.minY + bbox.height * 0.40),
+                    CGPoint(x: bbox.midX,
+                            y: bbox.minY + bbox.height * 0.62),
+                    CGPoint(x: bbox.minX + bbox.width * 0.38,
+                            y: bbox.minY + bbox.height * 0.80),
+                    CGPoint(x: bbox.minX + bbox.width * 0.62,
+                            y: bbox.minY + bbox.height * 0.80),
+                ]
+            }
+            faces.append(FaceDetection(bbox: bbox,
+                                       keypoints: keypoints,
+                                       score: observation.confidence,
+                                       method: "Apple Vision"))
+        }
+        return faces.sorted {
+            $0.bbox.width * $0.bbox.height > $1.bbox.width * $1.bbox.height
+        }
+    }
+
+    /// Last resort for a source photo that is all face: template-proportion
+    /// keypoints across the whole image. Locally these land within ~3 px
+    /// of SCRFD's keypoints on a 112x112 all-face photo.
+    static func manualAllFace(frame: CVPixelBuffer) -> FaceDetection {
+        let width = CGFloat(CVPixelBufferGetWidth(frame))
+        let height = CGFloat(CVPixelBufferGetHeight(frame))
+        let keypoints = arcFaceTemplate112.map {
+            CGPoint(x: $0.x / 112 * width, y: $0.y / 112 * height)
+        }
+        return FaceDetection(
+            bbox: CGRect(x: width * 0.05, y: height * 0.02,
+                         width: width * 0.9, height: height * 0.96),
+            keypoints: keypoints,
+            score: 0,
+            method: "all-face fallback")
+    }
+
+    /// Quick Vision-only check used when the source photo is picked, so
+    /// Eli sees "face found" immediately instead of after tapping Run.
+    static func quickSourceFaceCheck(image: UIImage) -> Bool {
+        guard let buffer = pixelBuffer(from: image) else { return false }
+        if !visionDetect(frame: buffer).isEmpty { return true }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        for scale in [CGFloat(0.55), CGFloat(0.4)] {
+            let transform = SimilarityTransform(
+                a: scale, b: 0,
+                tx: (CGFloat(width) - CGFloat(width) * scale) / 2,
+                ty: (CGFloat(height) - CGFloat(height) * scale) / 2)
+            let canvas = warp(source: buffer, transform: transform,
+                              width: width, height: height)
+            if !visionDetect(frame: canvas).isEmpty { return true }
+        }
+        return false
+    }
+
+    func detectSCRFD(frame: CVPixelBuffer, threshold: Float = 0.5) throws -> [FaceDetection] {
         guard let scrfd else { throw PipelineError.modelMissing("SCRFD.mlmodelc") }
         let inputSize = 640
         let frameW = CGFloat(CVPixelBufferGetWidth(frame))
@@ -414,7 +724,7 @@ final class FacePipeline {
                              width: bottomRight.x - topLeft.x,
                              height: bottomRight.y - topLeft.y),
                 keypoints: points,
-                score: scores[i]))
+                score: scores[i], method: "SCRFD"))
         }
         return Self.nonMaxSuppression(detections, iouThreshold: 0.4)
     }
@@ -583,21 +893,19 @@ final class FacePipeline {
     }
 
     static func pixelBuffer(from image: UIImage) -> CVPixelBuffer? {
-        guard let cgImage = image.cgImage else { return nil }
-        // Bake EXIF orientation into the pixels so keypoints match the image.
-        let oriented: CGImage
-        if image.imageOrientation == .up {
-            oriented = cgImage
-        } else {
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
-            let flattened = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: image.size)) }
-            guard let flattenedCG = flattened.cgImage else { return nil }
-            oriented = flattenedCG
+        // Bake EXIF orientation into the pixels so keypoints match the
+        // image as displayed.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
+        let flattened = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
         }
-        let width = oriented.width
-        let height = oriented.height
+        guard let cgImage = flattened.cgImage else { return nil }
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
         let buffer = makePixelBuffer(width: width, height: height)
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
@@ -609,14 +917,31 @@ final class FacePipeline {
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                     | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
-        context.draw(oriented, in: CGRect(x: 0, y: 0, width: width, height: height))
+        // Core Graphics' origin is bottom-left; without this flip the
+        // pixel buffer (read top row first) holds an upside-down face,
+        // which no detector can see. Draw via UIKit with the flip, the
+        // standard UIImage -> CVPixelBuffer recipe.
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        UIGraphicsPushContext(context)
+        flattened.draw(in: CGRect(x: 0, y: 0, width: width, height: height))
+        UIGraphicsPopContext()
         return buffer
     }
 
     /// Warp `source` into a new buffer; `transform` maps source points to destination points.
     static func warp(source: CVPixelBuffer, transform: SimilarityTransform, width: Int, height: Int) -> CVPixelBuffer {
+        warp(source: source,
+             affine: AffineTransform(a: transform.a, b: transform.b,
+                                     c: -transform.b, d: transform.a,
+                                     tx: transform.tx, ty: transform.ty),
+             width: width, height: height)
+    }
+
+    /// Warp `source` into a new buffer; `affine` maps source points to destination points.
+    static func warp(source: CVPixelBuffer, affine: AffineTransform, width: Int, height: Int) -> CVPixelBuffer {
         let result = makePixelBuffer(width: width, height: height)
-        let inverse = transform.inverse
+        let inverse = affine.inverse
         CVPixelBufferLockBaseAddress(source, .readOnly)
         CVPixelBufferLockBaseAddress(result, [])
         defer {
