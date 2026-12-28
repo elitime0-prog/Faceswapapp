@@ -11,15 +11,15 @@ struct FaceDetection {
 }
 
 enum PipelineError: LocalizedError {
-    case noFaceInSource
+    case noFaceInSource(String)
     case modelMissing(String)
     case invalidVideo(String)
     case processingFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .noFaceInSource:
-            return "No face found in the source image. Pick a clear, front-facing photo."
+        case .noFaceInSource(let diagnostic):
+            return "No face found in the source image (\(diagnostic)). Pick a clear, front-facing photo."
         case .modelMissing(let name):
             return "Missing CoreML model: \(name). Run Tools/convert_models.py on a Mac, then rebuild."
         case .invalidVideo(let message):
@@ -94,6 +94,10 @@ final class FacePipeline {
     private let arcFace: MLModel?
     private let inswapper: MLModel?
 
+    /// Highest SCRFD score seen across all detection attempts, shown in
+    /// the no-face error so a screenshot tells us how close it got.
+    private(set) var lastBestScore: Float = 0
+
     /// True when inswapper_128 is absent: the aligned source face is pasted
     /// onto the target instead of running the swap network, so the app
     /// still builds and runs end to end.
@@ -120,11 +124,13 @@ final class FacePipeline {
                       videoURL: URL,
                       progress: @escaping (Double) -> Void) async throws -> URL {
         guard let sourceBuffer = Self.pixelBuffer(from: source) else {
-            throw PipelineError.noFaceInSource
+            throw PipelineError.noFaceInSource("could not read the photo pixels")
         }
+        lastBestScore = 0
         guard let sourceFace = try detectWithFallbacks(frame: sourceBuffer)
             .max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height }) else {
-            throw PipelineError.noFaceInSource
+            throw PipelineError.noFaceInSource(
+                "best score \(String(format: "%.3f", lastBestScore)), photo \(CVPixelBufferGetWidth(sourceBuffer))x\(CVPixelBufferGetHeight(sourceBuffer))")
         }
         let sourceAligned128 = align(frame: sourceBuffer, keypoints: sourceFace.keypoints, size: 128)
         var sourceEmbedding: [Float]? = nil
@@ -261,11 +267,47 @@ final class FacePipeline {
         let direct = try detect(frame: frame)
         if !direct.isEmpty { return direct }
 
+        let padded = try paddedDetect(frame: frame)
+        if !padded.isEmpty { return padded }
+
+        // Rotated retries: a sideways or upside-down photo (EXIF
+        // orientation lost somewhere, or the photo itself is rotated)
+        // is invisible to SCRFD at any padding.
+        let width = CGFloat(CVPixelBufferGetWidth(frame))
+        let height = CGFloat(CVPixelBufferGetHeight(frame))
+        let rotations: [(transform: SimilarityTransform, canvasW: Int, canvasH: Int)] = [
+            // 90 degrees clockwise: (x, y) -> (height - y, x)
+            (SimilarityTransform(a: 0, b: 1, tx: height, ty: 0),
+             Int(height), Int(width)),
+            // 180 degrees: (x, y) -> (width - x, height - y)
+            (SimilarityTransform(a: -1, b: 0, tx: width, ty: height),
+             Int(width), Int(height)),
+            // 270 degrees clockwise: (x, y) -> (y, width - x)
+            (SimilarityTransform(a: 0, b: -1, tx: 0, ty: width),
+             Int(height), Int(width)),
+        ]
+        for rotation in rotations {
+            let canvas = Self.warp(source: frame, transform: rotation.transform,
+                                   width: rotation.canvasW, height: rotation.canvasH)
+            var found = try detect(frame: canvas, threshold: 0.4)
+            if found.isEmpty {
+                found = try paddedDetect(frame: canvas)
+            }
+            if !found.isEmpty {
+                return Self.mapBack(found, through: rotation.transform.inverse)
+            }
+        }
+        return []
+    }
+
+    /// Shrink-into-padded-canvas retries at lower thresholds.
+    private func paddedDetect(frame: CVPixelBuffer) throws -> [FaceDetection] {
         let width = CVPixelBufferGetWidth(frame)
         let height = CVPixelBufferGetHeight(frame)
         for (scale, threshold) in [(CGFloat(0.55), Float(0.4)),
                                    (CGFloat(0.4), Float(0.3)),
-                                   (CGFloat(0.7), Float(0.2))] {
+                                   (CGFloat(0.7), Float(0.2)),
+                                   (CGFloat(0.5), Float(0.1))] {
             let transform = SimilarityTransform(
                 a: scale, b: 0,
                 tx: (CGFloat(width) - CGFloat(width) * scale) / 2,
@@ -274,21 +316,31 @@ final class FacePipeline {
                                    width: width, height: height)
             let found = try detect(frame: canvas, threshold: threshold)
             if !found.isEmpty {
-                let inverse = transform.inverse
-                return found.map { face in
-                    let topLeft = inverse.apply(face.bbox.origin)
-                    let bottomRight = inverse.apply(
-                        CGPoint(x: face.bbox.maxX, y: face.bbox.maxY))
-                    return FaceDetection(
-                        bbox: CGRect(x: topLeft.x, y: topLeft.y,
-                                     width: bottomRight.x - topLeft.x,
-                                     height: bottomRight.y - topLeft.y),
-                        keypoints: face.keypoints.map { inverse.apply($0) },
-                        score: face.score)
-                }
+                return Self.mapBack(found, through: transform.inverse)
             }
         }
         return []
+    }
+
+    /// Map detections from a transformed canvas back to frame coordinates.
+    private static func mapBack(_ faces: [FaceDetection],
+                                through inverse: SimilarityTransform) -> [FaceDetection] {
+        faces.map { face in
+            let corners = [
+                CGPoint(x: face.bbox.minX, y: face.bbox.minY),
+                CGPoint(x: face.bbox.maxX, y: face.bbox.minY),
+                CGPoint(x: face.bbox.minX, y: face.bbox.maxY),
+                CGPoint(x: face.bbox.maxX, y: face.bbox.maxY),
+            ].map { inverse.apply($0) }
+            let minX = corners.map(\.x).min() ?? 0
+            let maxX = corners.map(\.x).max() ?? 0
+            let minY = corners.map(\.y).min() ?? 0
+            let maxY = corners.map(\.y).max() ?? 0
+            return FaceDetection(
+                bbox: CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY),
+                keypoints: face.keypoints.map { inverse.apply($0) },
+                score: face.score)
+        }
     }
 
     func detect(frame: CVPixelBuffer, threshold: Float = 0.5) throws -> [FaceDetection] {
@@ -313,6 +365,9 @@ final class FacePipeline {
         let scores = Self.values(of: scoreArray)
         let bboxes = Self.values(of: bboxArray)
         let kps = Self.values(of: kpsArray)
+        if let best = scores.max(), best > lastBestScore {
+            lastBestScore = best
+        }
 
         // Anchor layout for a 640 input: strides 8/16/32, 2 anchors per cell,
         // concatenated in that order by Tools/convert_models.py.
@@ -628,16 +683,21 @@ final class FacePipeline {
             throw PipelineError.processingFailed("could not read pixel buffer")
         }
         let stride = CVPixelBufferGetBytesPerRow(buffer)
-        let plane = width * height
+        // Respect MLMultiArray strides: storage is not guaranteed to be
+        // tightly packed, and writing as if it were scrambles the input.
+        let strides = array.strides.map { $0.intValue }
+        let channelStride = strides.count > 1 ? strides[1] : width * height
+        let rowStride = strides.count > 2 ? strides[2] : width
+        let colStride = strides.count > 3 ? strides[3] : 1
         let pointer = array.dataPointer.assumingMemoryBound(to: Float.self)
         for y in 0..<height {
             let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
             for x in 0..<width {
                 let offset = x * 4
-                let index = y * width + x
-                pointer[index] = normalize(row[offset + 2])           // R
-                pointer[plane + index] = normalize(row[offset + 1])   // G
-                pointer[2 * plane + index] = normalize(row[offset])   // B
+                let index = y * rowStride + x * colStride
+                pointer[index] = normalize(row[offset + 2])                        // R
+                pointer[channelStride + index] = normalize(row[offset + 1])        // G
+                pointer[2 * channelStride + index] = normalize(row[offset])        // B
             }
         }
         return array
@@ -671,23 +731,46 @@ final class FacePipeline {
         return buffer
     }
 
-    /// Flatten an MLMultiArray to [Float], handling float16 outputs from
-    /// float16-quantized models. Assumes contiguous row-major storage, which
-    /// is what the converted models produce.
+    /// Flatten an MLMultiArray to [Float] in logical row-major order,
+    /// handling float16 outputs from float16-quantized models and
+    /// respecting the array's strides (storage may be padded, so reading
+    /// it as tightly packed would scramble scores/bboxes/keypoints).
     static func values(of array: MLMultiArray) -> [Float] {
-        let count = array.count
+        let shape = array.shape.map { $0.intValue }
+        let strides = array.strides.map { $0.intValue }
+        guard shape.count == strides.count, !shape.isEmpty else {
+            return (0..<array.count).map { array[$0].floatValue }
+        }
+        // Storage offset for each logical (row-major) index.
+        var offsets: [Int] = []
+        offsets.reserveCapacity(array.count)
+        var indices = [Int](repeating: 0, count: shape.count)
+        for _ in 0..<array.count {
+            var offset = 0
+            for axis in shape.indices {
+                offset += indices[axis] * strides[axis]
+            }
+            offsets.append(offset)
+            var axis = shape.count - 1
+            while axis >= 0 {
+                indices[axis] += 1
+                if indices[axis] < shape[axis] { break }
+                indices[axis] = 0
+                axis -= 1
+            }
+        }
         switch array.dataType {
         case .float32:
             let pointer = array.dataPointer.assumingMemoryBound(to: Float.self)
-            return Array(UnsafeBufferPointer(start: pointer, count: count))
+            return offsets.map { pointer[$0] }
         case .float16:
             let pointer = array.dataPointer.assumingMemoryBound(to: Float16.self)
-            return (0..<count).map { Float(pointer[$0]) }
+            return offsets.map { Float(pointer[$0]) }
         case .double:
             let pointer = array.dataPointer.assumingMemoryBound(to: Double.self)
-            return (0..<count).map { Float(pointer[$0]) }
+            return offsets.map { Float(pointer[$0]) }
         default:
-            return (0..<count).map { array[$0].floatValue }
+            return (0..<array.count).map { array[$0].floatValue }
         }
     }
 }
