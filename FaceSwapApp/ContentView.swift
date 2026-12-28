@@ -39,12 +39,18 @@ struct ContentView: View {
     @StateObject private var viewModel = ViewModel()
     @State private var sourceItem: PhotosPickerItem?
     @State private var videoItem: PhotosPickerItem?
+    @State private var showingVideoPhotosPicker = false
     @State private var showingVideoImporter = false
 
     var body: some View {
         NavigationStack {
           ScrollView {
             VStack(spacing: 20) {
+                Text("Build 10")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+
                 if let errorMessage = viewModel.errorMessage {
                     Text(errorMessage)
                         .font(.subheadline)
@@ -76,12 +82,14 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(viewModel.isRunning)
 
-                // Pick from Photos first: that is where iPhone videos live.
-                // The old build only opened Files, so a video in the Photos
-                // library could not be picked at all.
-                PhotosPicker(selection: $videoItem, matching: .videos) {
-                    Label(viewModel.videoURL == nil ? "Pick target video" : "Target: \(viewModel.videoURL!.lastPathComponent)",
-                          systemImage: "video")
+                // Library first: Eli's Chrome video only works picked from
+                // the Photos library. Presented via the photosPicker
+                // modifier from a plain button so it reliably opens.
+                Button {
+                    showingVideoPhotosPicker = true
+                } label: {
+                    Label(viewModel.videoURL == nil ? "Pick video from Photos library" : "Target: \(viewModel.videoURL!.lastPathComponent)",
+                          systemImage: "photo.on.rectangle")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -90,7 +98,7 @@ struct ContentView: View {
                 Button {
                     showingVideoImporter = true
                 } label: {
-                    Label("Pick video from Files instead", systemImage: "folder")
+                    Label("Pick video from Files", systemImage: "folder")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -188,6 +196,9 @@ struct ContentView: View {
                     videoItem = nil
                 }
             }
+            .photosPicker(isPresented: $showingVideoPhotosPicker,
+                          selection: $videoItem,
+                          matching: .videos)
             // Allow any file here: Eli's video file was greyed out by the
             // movie-type filter, so tapping it did nothing at all. If the
             // picked file is not a readable video, the import/run errors
