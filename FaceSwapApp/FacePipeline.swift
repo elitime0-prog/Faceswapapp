@@ -274,7 +274,7 @@ final class FacePipeline {
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: min(12_000_000, max(1_000_000, width * height * 4)),
+                AVVideoAverageBitRateKey: min(16_000_000, max(2_000_000, width * height * 6)),
                 AVVideoExpectedSourceFrameRateKey: Int(fps.rounded()),
                 AVVideoMaxKeyFrameIntervalKey: Int(fps.rounded()),
             ],
@@ -329,11 +329,11 @@ final class FacePipeline {
                 if firstPresentationTime == nil { firstPresentationTime = rawPresentationTime }
                 let presentationTime = CMTimeSubtract(rawPresentationTime,
                                                       firstPresentationTime ?? .zero)
-                // Detect every third frame and reuse the face in between:
-                // a third of the Vision work, heat and memory churn for
-                // at most two frames of lag. Exhaustive detector retries
-                // run on the first frame and periodically.
-                let shouldDetect = lastTargetFace == nil || frameIndex % 3 == 0
+                // Detect every frame. Build 13 detected every third
+                // frame to save memory and the face visibly lagged and
+                // jumped; the autorelease pool and size cap already
+                // fixed the memory problem, so tracking wins now.
+                let shouldDetect = true
                 let exhaustive = frameIndex == 0 || frameIndex % 30 == 0
                 let (processed, didSwap) = try processFrame(
                     frame,
@@ -347,7 +347,7 @@ final class FacePipeline {
                         lastTargetFace = detected
                         framesSinceFace = 0
                     } else {
-                        framesSinceFace += 3
+                        framesSinceFace += 1
                     }
                 }
                 while !writerInput.isReadyForMoreMediaData {
@@ -458,6 +458,38 @@ final class FacePipeline {
         return eyeDistance > 4
     }
 
+    /// Temporal smoothing for tracking: raw per-frame keypoints jitter
+    /// and the swapped face swims. Blend toward the previous frame,
+    /// trusting the new detection more as the face actually moves, and
+    /// snap fully on a big jump (scene cut / fast turn) so smoothing
+    /// never drags the face behind.
+    private static func smoothed(_ face: FaceDetection,
+                                 previous: FaceDetection) -> FaceDetection {
+        let center = CGPoint(x: face.bbox.midX, y: face.bbox.midY)
+        let previousCenter = CGPoint(x: previous.bbox.midX, y: previous.bbox.midY)
+        let jump = hypot(center.x - previousCenter.x, center.y - previousCenter.y)
+        let faceSize = max(face.bbox.width, 1)
+        if jump > faceSize * 0.6 {
+            return face
+        }
+        // alpha = weight on the new detection: 0.55 when still,
+        // rising to 0.9 when moving.
+        let alpha = min(0.9, 0.55 + Double(jump / faceSize))
+        let beta = 1 - alpha
+        func blend(_ new: CGFloat, _ old: CGFloat) -> CGFloat {
+            CGFloat(alpha) * new + CGFloat(beta) * old
+        }
+        let keypoints = zip(face.keypoints, previous.keypoints).map {
+            CGPoint(x: blend($0.x, $1.x), y: blend($0.y, $1.y))
+        }
+        let bbox = CGRect(x: blend(face.bbox.minX, previous.bbox.minX),
+                          y: blend(face.bbox.minY, previous.bbox.minY),
+                          width: blend(face.bbox.width, previous.bbox.width),
+                          height: blend(face.bbox.height, previous.bbox.height))
+        return FaceDetection(bbox: bbox, keypoints: keypoints,
+                             score: face.score, method: face.method)
+    }
+
     private func processFrame(_ frame: CVPixelBuffer,
                               sourceAligned128: CVPixelBuffer,
                               sourceEmbedding: [Float]?,
@@ -470,6 +502,9 @@ final class FacePipeline {
             detected = faces.max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height })
             if let face = detected, !Self.isUsable(face) {
                 detected = nil
+            }
+            if let face = detected, let previous = lastFace {
+                detected = Self.smoothed(face, previous: previous)
             }
             lastDetectedFace = detected
         }
@@ -503,7 +538,26 @@ final class FacePipeline {
                              exhaustive: Bool = true,
                              allowManual: Bool = false) throws -> [FaceDetection] {
         let vision = Self.visionDetect(frame: frame)
-        if !vision.isEmpty { return vision }
+        if !vision.isEmpty {
+            // Vision decides a face exists (it fixed identification);
+            // SCRFD's five keypoints are the ones inswapper alignment
+            // was trained with, so prefer them when SCRFD agrees with
+            // Vision about where the face is. Disagreement or a miss
+            // keeps Vision, so identification cannot regress.
+            if scrfd != nil,
+               let visionFace = vision.max(by: {
+                   $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height
+               }),
+               let scrfdFaces = try? detectSCRFD(frame: frame),
+               let match = scrfdFaces.max(by: {
+                   Self.iou($0.bbox, visionFace.bbox) < Self.iou($1.bbox, visionFace.bbox)
+               }),
+               Self.iou(match.bbox, visionFace.bbox) > 0.25,
+               Self.isUsable(match) {
+                return [match]
+            }
+            return vision
+        }
 
         if scrfd != nil {
             let direct = try detectSCRFD(frame: frame)
@@ -529,6 +583,13 @@ final class FacePipeline {
             return [Self.manualAllFace(frame: frame)]
         }
         return []
+    }
+
+    private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let inter = a.intersection(b)
+        guard !inter.isNull, inter.width > 0, inter.height > 0 else { return 0 }
+        let union = a.width * a.height + b.width * b.height - inter.width * inter.height
+        return union > 0 ? (inter.width * inter.height) / union : 0
     }
 
     /// Shrink-into-padded-canvas retries (Vision, then SCRFD) for faces
@@ -844,6 +905,23 @@ final class FacePipeline {
     // MARK: - ArcFace embedding
 
     func embedding(forAligned112 aligned: CVPixelBuffer) throws -> [Float] {
+        // Flip test-time augmentation: average the embedding of the
+        // aligned face and its mirror. A steadier identity vector is
+        // the cheapest identity-quality win available.
+        let first = try embeddingOnce(forAligned112: aligned)
+        let flipped = Self.flipHorizontal(aligned)
+        guard let second = try? embeddingOnce(forAligned112: flipped) else {
+            return first
+        }
+        var averaged = zip(first, second).map { ($0 + $1) / 2 }
+        let norm = sqrt(averaged.reduce(Float(0)) { $0 + $1 * $1 })
+        if norm.isFinite, norm > 0 {
+            averaged = averaged.map { $0 / norm }
+        }
+        return averaged
+    }
+
+    private func embeddingOnce(forAligned112 aligned: CVPixelBuffer) throws -> [Float] {
         guard let arcFace else { throw PipelineError.modelMissing("ArcFace.mlmodelc") }
         let input = try Self.multiArray(from: aligned) { (Float($0) - 127.5) / 127.5 }
         let provider = try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(multiArray: input)])
@@ -851,7 +929,7 @@ final class FacePipeline {
         guard let array = output.featureValue(for: "embedding")?.multiArrayValue else {
             throw PipelineError.processingFailed("ArcFace output must be named embedding")
         }
-        var values = Self.values(of: array)
+        let values = Self.values(of: array)
         guard values.count == 512 else {
             throw PipelineError.processingFailed("ArcFace embedding must be 512-d, got \(values.count)")
         }
@@ -865,6 +943,30 @@ final class FacePipeline {
     // MARK: - inswapper_128
 
     func swap(aligned: CVPixelBuffer, sourceEmbedding: [Float]) throws -> CVPixelBuffer {
+        // Flip TTA: swap the aligned face and its mirror, flip the
+        // mirror result back, average. Cancels one-sided artifacts
+        // (the "adds features" look) and steadies identity.
+        var values = try swapOnce(aligned: aligned, sourceEmbedding: sourceEmbedding)
+        if let mirrored = try? swapOnce(aligned: Self.flipHorizontal(aligned),
+                                        sourceEmbedding: sourceEmbedding) {
+            let size = 128
+            let plane = size * size
+            for channel in 0..<3 {
+                for y in 0..<size {
+                    for x in 0..<size {
+                        let index = channel * plane + y * size + x
+                        let mirrorIndex = channel * plane + y * size + (size - 1 - x)
+                        values[index] = (values[index] + mirrored[mirrorIndex]) / 2
+                    }
+                }
+            }
+        }
+        let enhanced = Self.enhance(swapped: values, alignedTarget: aligned, size: 128)
+        return Self.pixelBuffer(fromPlanarRGB: enhanced, size: 128)
+    }
+
+    private func swapOnce(aligned: CVPixelBuffer,
+                          sourceEmbedding: [Float]) throws -> [Float] {
         guard let inswapper else { throw PipelineError.modelMissing("inswapper_128.mlmodelc") }
         let target = try Self.multiArray(from: aligned) { Float($0) / 255.0 }
         let source = try MLMultiArray(shape: [1, 512], dataType: .float32)
@@ -882,7 +984,171 @@ final class FacePipeline {
             throw PipelineError.processingFailed(
                 "inswapper_128 output has \(values.count) values, expected \(3 * 128 * 128)")
         }
-        return Self.pixelBuffer(fromPlanarRGB: values, size: 128)
+        // Normalize to 0...1 regardless of converter output range.
+        let scale: Float = (values.max() ?? 0) > 1.5 ? 1 / 255 : 1
+        return Array(values.prefix(3 * 128 * 128)).map { min(1, max(0, $0 * scale)) }
+    }
+
+    /// Sharpness + color match for the raw 128px swap, which Eli
+    /// rightly called very blurry:
+    /// 1. Color: match the swapped face's per-channel mean/contrast to
+    ///    the target face it replaces, so it sits in the scene light.
+    /// 2. Detail transfer: add the target face's high-frequency detail
+    ///    (skin texture, pores, expression lines) back onto the swap.
+    /// 3. Unsharp mask on the swap itself.
+    /// All in 0...1 planar RGB.
+    private static func enhance(swapped: [Float],
+                                alignedTarget: CVPixelBuffer,
+                                size: Int) -> [Float] {
+        let plane = size * size
+        guard swapped.count >= 3 * plane,
+              let target = planarRGB(from: alignedTarget, size: size) else {
+            return swapped
+        }
+        var result = swapped
+
+        // Central ellipse mask weights for color statistics.
+        func maskWeight(x: Int, y: Int) -> Float {
+            let nx = (Float(x) - Float(size) / 2) / (Float(size) * 0.38)
+            let ny = (Float(y) - Float(size) / 2) / (Float(size) * 0.44)
+            return nx * nx + ny * ny < 1 ? 1 : 0
+        }
+        for channel in 0..<3 {
+            var weightSum: Float = 0
+            var swappedMean: Float = 0
+            var targetMean: Float = 0
+            for y in 0..<size {
+                for x in 0..<size {
+                    let weight = maskWeight(x: x, y: y)
+                    guard weight > 0 else { continue }
+                    let index = channel * plane + y * size + x
+                    weightSum += weight
+                    swappedMean += result[index] * weight
+                    targetMean += target[index] * weight
+                }
+            }
+            guard weightSum > 0 else { continue }
+            swappedMean /= weightSum
+            targetMean /= weightSum
+            var swappedVar: Float = 0
+            var targetVar: Float = 0
+            for y in 0..<size {
+                for x in 0..<size {
+                    let weight = maskWeight(x: x, y: y)
+                    guard weight > 0 else { continue }
+                    let index = channel * plane + y * size + x
+                    swappedVar += (result[index] - swappedMean) * (result[index] - swappedMean) * weight
+                    targetVar += (target[index] - targetMean) * (target[index] - targetMean) * weight
+                }
+            }
+            let swappedStd = sqrt(swappedVar / weightSum)
+            let targetStd = sqrt(targetVar / weightSum)
+            let gain = swappedStd > 0.001
+                ? min(1.3, max(0.7, targetStd / swappedStd)) : 1
+            // Blend the correction at 70% so identity color is not erased.
+            for index in (channel * plane)..<((channel + 1) * plane) {
+                let corrected = (result[index] - swappedMean) * gain + targetMean
+                result[index] = result[index] * 0.3 + corrected * 0.7
+            }
+        }
+
+        let blurredSwapped = boxBlur(result, size: size, radius: 2)
+        let blurredTarget = boxBlur(target, size: size, radius: 2)
+        for index in result.indices {
+            let unsharp = (result[index] - blurredSwapped[index]) * 0.9
+            let detail = (target[index] - blurredTarget[index]) * 0.55
+            result[index] = min(1, max(0, result[index] + unsharp + detail))
+        }
+        return result
+    }
+
+    /// Separable box blur over planar RGB.
+    private static func boxBlur(_ values: [Float], size: Int, radius: Int) -> [Float] {
+        let plane = size * size
+        var horizontal = values
+        var blurred = values
+        for channel in 0..<3 {
+            let base = channel * plane
+            for y in 0..<size {
+                for x in 0..<size {
+                    var sum: Float = 0
+                    var count: Float = 0
+                    for dx in -radius...radius {
+                        let sx = min(size - 1, max(0, x + dx))
+                        sum += values[base + y * size + sx]
+                        count += 1
+                    }
+                    horizontal[base + y * size + x] = sum / count
+                }
+            }
+            for y in 0..<size {
+                for x in 0..<size {
+                    var sum: Float = 0
+                    var count: Float = 0
+                    for dy in -radius...radius {
+                        let sy = min(size - 1, max(0, y + dy))
+                        sum += horizontal[base + sy * size + x]
+                        count += 1
+                    }
+                    blurred[base + y * size + x] = sum / count
+                }
+            }
+        }
+        return blurred
+    }
+
+    /// BGRA buffer -> planar RGB floats in 0...1 (top-left size x size).
+    private static func planarRGB(from buffer: CVPixelBuffer, size: Int) -> [Float]? {
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        guard width >= size, height >= size else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let plane = size * size
+        var values = [Float](repeating: 0, count: 3 * plane)
+        for y in 0..<size {
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<size {
+                let offset = x * 4
+                let index = y * size + x
+                values[index] = Float(row[offset + 2]) / 255          // R
+                values[plane + index] = Float(row[offset + 1]) / 255  // G
+                values[2 * plane + index] = Float(row[offset]) / 255  // B
+            }
+        }
+        return values
+    }
+
+    /// Horizontally flipped copy of a BGRA buffer.
+    private static func flipHorizontal(_ source: CVPixelBuffer) -> CVPixelBuffer {
+        let width = CVPixelBufferGetWidth(source)
+        let height = CVPixelBufferGetHeight(source)
+        let result = makePixelBuffer(width: width, height: height)
+        CVPixelBufferLockBaseAddress(source, .readOnly)
+        CVPixelBufferLockBaseAddress(result, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(result, [])
+            CVPixelBufferUnlockBaseAddress(source, .readOnly)
+        }
+        guard let src = CVPixelBufferGetBaseAddress(source),
+              let dst = CVPixelBufferGetBaseAddress(result) else { return result }
+        let srcStride = CVPixelBufferGetBytesPerRow(source)
+        let dstStride = CVPixelBufferGetBytesPerRow(result)
+        for y in 0..<height {
+            let srcRow = src.advanced(by: y * srcStride).assumingMemoryBound(to: UInt8.self)
+            let dstRow = dst.advanced(by: y * dstStride).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<width {
+                let srcOffset = x * 4
+                let dstOffset = (width - 1 - x) * 4
+                dstRow[dstOffset] = srcRow[srcOffset]
+                dstRow[dstOffset + 1] = srcRow[srcOffset + 1]
+                dstRow[dstOffset + 2] = srcRow[srcOffset + 2]
+                dstRow[dstOffset + 3] = srcRow[srcOffset + 3]
+            }
+        }
+        return result
     }
 
     // MARK: - Paste back with feathered elliptical mask
@@ -928,9 +1194,11 @@ final class FacePipeline {
 
         // Ellipse in aligned space; alpha feathers to 0 at its edge.
         let center = size / 2
-        let radiusX = size * 0.42
-        let radiusY = size * 0.48
-        let feather: CGFloat = 0.22
+        // Tighter than build 13: a wide ellipse pastes hairline and
+        // background features that read as "added features".
+        let radiusX = size * 0.38
+        let radiusY = size * 0.44
+        let feather: CGFloat = 0.18
 
         for y in minY...maxY {
             let dstRow = dstBase.advanced(by: y * dstStride).assumingMemoryBound(to: UInt8.self)
