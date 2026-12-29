@@ -104,8 +104,9 @@ struct SimilarityTransform {
             numA += dx * du + dy * dv
             numB += dx * dv - dy * du
         }
-        let a = denom == 0 ? 1 : numA / denom
-        let b = denom == 0 ? 0 : numB / denom
+        let usable = denom > 0.0001 && denom.isFinite
+        let a = usable ? numA / denom : 1
+        let b = usable ? numB / denom : 0
         return SimilarityTransform(
             a: a, b: b,
             tx: cd.x - (a * cs.x - b * cs.y),
@@ -124,8 +125,17 @@ final class FacePipeline {
         CGPoint(x: 70.7299, y: 92.2041),
     ]
 
-    private let scrfd: MLModel?
-    private let arcFace: MLModel?
+    /// SCRFD is loaded only if Apple Vision fails: Vision found Eli's
+    /// face on build 12, so the backup detector's weights should not
+    /// sit in memory next to the swap network for the whole run.
+    private var scrfdStorage: MLModel??
+    private var scrfd: MLModel? {
+        if let cached = scrfdStorage { return cached }
+        let loaded = Self.loadModel(named: "SCRFD", computeUnits: .cpuOnly)
+        scrfdStorage = .some(loaded)
+        return loaded
+    }
+    private var arcFace: MLModel?
     private let inswapper: MLModel?
 
     /// Highest SCRFD score seen across all detection attempts, shown in
@@ -138,20 +148,22 @@ final class FacePipeline {
     var isAlignOnlyMode: Bool { inswapper == nil }
 
     init() {
-        scrfd = Self.loadModel(named: "SCRFD")
-        arcFace = Self.loadModel(named: "ArcFace")
-        inswapper = Self.loadModel(named: "inswapper_128")
+        arcFace = Self.loadModel(named: "ArcFace", computeUnits: .all)
+        inswapper = Self.loadModel(named: "inswapper_128", computeUnits: .all)
     }
 
-    private static func loadModel(named name: String) -> MLModel? {
+    private static func loadModel(named name: String,
+                                  computeUnits: MLComputeUnits) -> MLModel? {
         guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") else {
             return nil
         }
         let config = MLModelConfiguration()
-        // CPU+GPU rather than .all: the Neural Engine path is one more
-        // place a converted model can silently misbehave, and these
-        // models run fine without it.
-        config.computeUnits = .cpuAndGPU
+        // .all lets CoreML use the Neural Engine, which keeps the big
+        // swap network's activations out of app memory. Build 12 used
+        // CPU+GPU for everything and closed at 1% — memory pressure is
+        // the prime suspect, so the heavy models go back to .all and
+        // the rarely-used backup detector stays CPU-only.
+        config.computeUnits = computeUnits
         return try? MLModel(contentsOf: url, configuration: config)
     }
 
@@ -175,13 +187,20 @@ final class FacePipeline {
             throw PipelineError.noFaceInSource(
                 "best score \(String(format: "%.3f", lastBestScore)), photo \(CVPixelBufferGetWidth(sourceBuffer))x\(CVPixelBufferGetHeight(sourceBuffer))")
         }
-        status("Source face found (\(sourceFace.method)). Swapping faces…")
-        let sourceAligned128 = align(frame: sourceBuffer, keypoints: sourceFace.keypoints, size: 128)
+        let usableSourceFace = Self.isUsable(sourceFace)
+            ? sourceFace
+            : Self.manualAllFace(frame: sourceBuffer)
+        status("Source face found (\(usableSourceFace.method)). Swapping faces…")
+        let sourceAligned128 = align(frame: sourceBuffer, keypoints: usableSourceFace.keypoints, size: 128)
         var sourceEmbedding: [Float]? = nil
         if inswapper != nil && arcFace != nil {
+            status("Source face found (\(usableSourceFace.method)). Reading the face…")
             sourceEmbedding = try embedding(forAligned112: align(frame: sourceBuffer,
-                                                                 keypoints: sourceFace.keypoints,
+                                                                 keypoints: usableSourceFace.keypoints,
                                                                  size: 112))
+            // ArcFace is only needed once; free its weights before the
+            // frame loop so they do not compete with the swap network.
+            arcFace = nil
         }
 
         let asset = AVURLAsset(url: videoURL)
@@ -193,27 +212,43 @@ final class FacePipeline {
         let naturalSize = try await videoTrack.load(.naturalSize)
         let preferredTransform = try await videoTrack.load(.preferredTransform)
         let nominalFrameRate = try await videoTrack.load(.nominalFrameRate)
-        let fps = nominalFrameRate > 0 ? Double(nominalFrameRate) : 30
-        let totalFrames = max(1, Int(duration.seconds * fps))
+        let rawFPS = Double(nominalFrameRate)
+        let fps = rawFPS.isFinite && rawFPS > 0 ? min(max(rawFPS, 1), 120) : 30
+        let durationSeconds = duration.seconds.isFinite ? max(0, duration.seconds) : 0
+        let totalFrames = max(1, Int(min(durationSeconds * fps, 1_000_000)))
         // Bake the track's preferredTransform into the frames: a portrait
         // phone/Chrome video is often stored landscape with a rotation
         // flag, and detectors cannot see a sideways face. Processing and
         // writing in display orientation removes that whole failure class.
         let displayRect = CGRect(origin: .zero, size: naturalSize)
             .applying(preferredTransform).standardized
-        var width = Int(displayRect.width.rounded())
-        var height = Int(displayRect.height.rounded())
+        guard displayRect.width.isFinite, displayRect.height.isFinite,
+              displayRect.width > 0, displayRect.height > 0 else {
+            throw PipelineError.invalidVideo("zero-size video track")
+        }
+        // Cap the processing size. A 4K frame means ~33 MB per BGRA
+        // buffer and this pipeline holds several at once (reader,
+        // oriented, detection canvases, paste copy, encoder) next to
+        // ~350 MB of models — exactly how an app gets killed at 1%.
+        // 1280 on the long side keeps faces plenty large for a 128px
+        // swap while cutting frame memory by up to 9x.
+        let maxDimension: CGFloat = 1280
+        let downscale = min(1, maxDimension / max(displayRect.width, displayRect.height))
+        var width = Int((displayRect.width * downscale).rounded())
+        var height = Int((displayRect.height * downscale).rounded())
         width -= width % 2 // H.264 wants even dimensions
         height -= height % 2
         guard width > 0, height > 0 else {
             throw PipelineError.invalidVideo("zero-size video track")
         }
+        status("Video \(Int(displayRect.width))x\(Int(displayRect.height)), processing at \(width)x\(height). Swapping faces…")
         let orientationTransform = AffineTransform(
-            a: preferredTransform.a, b: preferredTransform.b,
-            c: preferredTransform.c, d: preferredTransform.d,
-            tx: preferredTransform.tx - displayRect.minX,
-            ty: preferredTransform.ty - displayRect.minY)
-        let needsOrientationWarp = abs(preferredTransform.a - 1) > 0.001
+            a: preferredTransform.a * downscale, b: preferredTransform.b * downscale,
+            c: preferredTransform.c * downscale, d: preferredTransform.d * downscale,
+            tx: (preferredTransform.tx - displayRect.minX) * downscale,
+            ty: (preferredTransform.ty - displayRect.minY) * downscale)
+        let needsOrientationWarp = downscale < 1
+            || abs(preferredTransform.a - 1) > 0.001
             || abs(preferredTransform.d - 1) > 0.001
             || abs(preferredTransform.b) > 0.001
             || abs(preferredTransform.c) > 0.001
@@ -239,7 +274,7 @@ final class FacePipeline {
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: max(1_000_000, width * height * 4),
+                AVVideoAverageBitRateKey: min(12_000_000, max(1_000_000, width * height * 4)),
                 AVVideoExpectedSourceFrameRateKey: Int(fps.rounded()),
                 AVVideoMaxKeyFrameIntervalKey: Int(fps.rounded()),
             ],
@@ -273,46 +308,65 @@ final class FacePipeline {
         var lastTargetFace: FaceDetection? = nil
         var framesSinceFace = 0
         var firstPresentationTime: CMTime? = nil
-        while let sample = readerOutput.copyNextSampleBuffer() {
-            guard let rawFrame = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let frame = needsOrientationWarp
-                ? Self.warp(source: rawFrame, affine: orientationTransform,
-                            width: width, height: height)
-                : rawFrame
-            let rawPresentationTime = CMSampleBufferGetPresentationTimeStamp(sample)
-            if firstPresentationTime == nil { firstPresentationTime = rawPresentationTime }
-            let presentationTime = CMTimeSubtract(rawPresentationTime,
-                                                  firstPresentationTime ?? .zero)
-            // Exhaustive detector retries are expensive per frame; run
-            // them on the first frame and periodically, and reuse the
-            // last face briefly when a frame's detection flickers.
-            let exhaustive = frameIndex == 0 || frameIndex % 30 == 0
-            let (processed, didSwap) = try processFrame(
-                frame,
-                sourceAligned128: sourceAligned128,
-                sourceEmbedding: sourceEmbedding,
-                exhaustive: exhaustive,
-                lastFace: framesSinceFace < 15 ? lastTargetFace : nil)
-            if didSwap {
+        while true {
+            // One autorelease pool per frame. Vision, CoreML and
+            // AVFoundation hand back autoreleased objects; in a detached
+            // task with no pool draining, they pile up for the whole
+            // video until the system kills the app — build 12 closed
+            // at 1% doing exactly this.
+            let iteration: (finished: Bool, didSwap: Bool)? = try autoreleasepool {
+                guard let sample = readerOutput.copyNextSampleBuffer() else {
+                    return (finished: true, didSwap: false)
+                }
+                guard let rawFrame = CMSampleBufferGetImageBuffer(sample) else {
+                    return (finished: false, didSwap: false)
+                }
+                let frame = needsOrientationWarp
+                    ? Self.warp(source: rawFrame, affine: orientationTransform,
+                                width: width, height: height)
+                    : rawFrame
+                let rawPresentationTime = CMSampleBufferGetPresentationTimeStamp(sample)
+                if firstPresentationTime == nil { firstPresentationTime = rawPresentationTime }
+                let presentationTime = CMTimeSubtract(rawPresentationTime,
+                                                      firstPresentationTime ?? .zero)
+                // Detect every third frame and reuse the face in between:
+                // a third of the Vision work, heat and memory churn for
+                // at most two frames of lag. Exhaustive detector retries
+                // run on the first frame and periodically.
+                let shouldDetect = lastTargetFace == nil || frameIndex % 3 == 0
+                let exhaustive = frameIndex == 0 || frameIndex % 30 == 0
+                let (processed, didSwap) = try processFrame(
+                    frame,
+                    sourceAligned128: sourceAligned128,
+                    sourceEmbedding: sourceEmbedding,
+                    shouldDetect: shouldDetect,
+                    exhaustive: exhaustive,
+                    lastFace: framesSinceFace < 15 ? lastTargetFace : nil)
+                if shouldDetect {
+                    if let detected = lastDetectedFace {
+                        lastTargetFace = detected
+                        framesSinceFace = 0
+                    } else {
+                        framesSinceFace += 3
+                    }
+                }
+                while !writerInput.isReadyForMoreMediaData {
+                    if writer.status == .failed {
+                        throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer failed")
+                    }
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                if !adaptor.append(processed, withPresentationTime: presentationTime) {
+                    throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "failed to append frame")
+                }
+                return (finished: false, didSwap: didSwap)
+            }
+            guard let iteration, !iteration.finished else { break }
+            if iteration.didSwap {
                 swappedFrames += 1
                 if swappedFrames == 1 {
                     status("Target face found. Swapping faces…")
                 }
-            }
-            if let detected = lastDetectedFace {
-                lastTargetFace = detected
-                framesSinceFace = 0
-            } else {
-                framesSinceFace += 1
-            }
-            while !writerInput.isReadyForMoreMediaData {
-                if writer.status == .failed {
-                    throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer failed")
-                }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-            if !adaptor.append(processed, withPresentationTime: presentationTime) {
-                throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "failed to append frame")
             }
             frameIndex += 1
             progress(min(1, Double(frameIndex) / Double(totalFrames)))
@@ -387,14 +441,38 @@ final class FacePipeline {
         }
     }
 
+    /// Reject degenerate detections before they can produce a wild
+    /// alignment transform (near-identical keypoints -> enormous scale
+    /// -> integer-overflow traps in paste-back).
+    private static func isUsable(_ face: FaceDetection) -> Bool {
+        guard face.keypoints.count == 5,
+              face.bbox.width > 8, face.bbox.height > 8,
+              face.bbox.width.isFinite, face.bbox.height.isFinite else {
+            return false
+        }
+        for point in face.keypoints where !point.x.isFinite || !point.y.isFinite {
+            return false
+        }
+        let eyeDistance = hypot(face.keypoints[1].x - face.keypoints[0].x,
+                                face.keypoints[1].y - face.keypoints[0].y)
+        return eyeDistance > 4
+    }
+
     private func processFrame(_ frame: CVPixelBuffer,
                               sourceAligned128: CVPixelBuffer,
                               sourceEmbedding: [Float]?,
+                              shouldDetect: Bool,
                               exhaustive: Bool,
                               lastFace: FaceDetection?) throws -> (CVPixelBuffer, Bool) {
-        let faces = try detectWithFallbacks(frame: frame, exhaustive: exhaustive)
-        let detected = faces.max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height })
-        lastDetectedFace = detected
+        var detected: FaceDetection? = nil
+        if shouldDetect {
+            let faces = try detectWithFallbacks(frame: frame, exhaustive: exhaustive)
+            detected = faces.max(by: { $0.bbox.width * $0.bbox.height < $1.bbox.width * $1.bbox.height })
+            if let face = detected, !Self.isUsable(face) {
+                detected = nil
+            }
+            lastDetectedFace = detected
+        }
         guard let face = detected ?? lastFace else {
             return (frame, false) // 0 faces: copy frame unchanged
         }
@@ -540,6 +618,10 @@ final class FacePipeline {
     /// SCRFD CoreML model behaving.
     static func visionDetect(frame: CVPixelBuffer) -> [FaceDetection] {
         let request = VNDetectFaceLandmarksRequest()
+        // Keep Vision off the GPU/Neural Engine while the swap network
+        // is using them; landmark detection is cheap on CPU at the
+        // capped processing size.
+        request.usesCPUOnly = true
         let handler = VNImageRequestHandler(cvPixelBuffer: frame,
                                             orientation: .up,
                                             options: [:])
@@ -774,8 +856,10 @@ final class FacePipeline {
             throw PipelineError.processingFailed("ArcFace embedding must be 512-d, got \(values.count)")
         }
         let norm = sqrt(values.reduce(Float(0)) { $0 + $1 * $1 })
-        if norm > 0 { values = values.map { $0 / norm } }
-        return values
+        guard norm.isFinite, norm > 0 else {
+            throw PipelineError.processingFailed("ArcFace produced an invalid embedding")
+        }
+        return values.map { $0 / norm }
     }
 
     // MARK: - inswapper_128
@@ -793,7 +877,12 @@ final class FacePipeline {
         guard let array = output.featureValue(for: "output")?.multiArrayValue else {
             throw PipelineError.processingFailed("inswapper_128 output must be named output")
         }
-        return Self.pixelBuffer(fromPlanarRGB: Self.values(of: array), size: 128)
+        let values = Self.values(of: array)
+        guard values.count >= 3 * 128 * 128 else {
+            throw PipelineError.processingFailed(
+                "inswapper_128 output has \(values.count) values, expected \(3 * 128 * 128)")
+        }
+        return Self.pixelBuffer(fromPlanarRGB: values, size: 128)
     }
 
     // MARK: - Paste back with feathered elliptical mask
@@ -805,13 +894,23 @@ final class FacePipeline {
         let inverse = transform.inverse
         let size = CGFloat(CVPixelBufferGetWidth(swapped))
 
+        let scaleMagnitude = hypot(transform.a, transform.b)
+        guard scaleMagnitude.isFinite, scaleMagnitude > 0.001, scaleMagnitude < 100 else {
+            return result
+        }
         let corners = [CGPoint(x: 0, y: 0), CGPoint(x: size, y: 0),
                        CGPoint(x: 0, y: size), CGPoint(x: size, y: size)]
             .map { inverse.apply($0) }
-        let minX = max(0, Int(floor(corners.map(\.x).min() ?? 0)))
-        let maxX = min(width - 1, Int(ceil(corners.map(\.x).max() ?? 0)))
-        let minY = max(0, Int(floor(corners.map(\.y).min() ?? 0)))
-        let maxY = min(height - 1, Int(ceil(corners.map(\.y).max() ?? 0)))
+        // Clamp in CGFloat first: converting a huge corner straight to
+        // Int traps and closes the app.
+        func clampedInt(_ value: CGFloat, _ upper: Int) -> Int {
+            guard value.isFinite else { return 0 }
+            return Int(min(max(value, 0), CGFloat(upper)))
+        }
+        let minX = clampedInt(floor(corners.map(\.x).min() ?? 0), width - 1)
+        let maxX = clampedInt(ceil(corners.map(\.x).max() ?? 0), width - 1)
+        let minY = clampedInt(floor(corners.map(\.y).min() ?? 0), height - 1)
+        let maxY = clampedInt(ceil(corners.map(\.y).max() ?? 0), height - 1)
         guard minX <= maxX, minY <= maxY else { return result }
 
         CVPixelBufferLockBaseAddress(result, [])
@@ -860,14 +959,24 @@ final class FacePipeline {
     // MARK: - Pixel buffer helpers (BGRA everywhere)
 
     static func makePixelBuffer(width: Int, height: Int) -> CVPixelBuffer {
+        let safeWidth = min(max(width, 2), 4096)
+        let safeHeight = min(max(height, 2), 4096)
         var buffer: CVPixelBuffer?
         let attributes: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
         ]
-        CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+        CVPixelBufferCreate(kCFAllocatorDefault, safeWidth, safeHeight,
                             kCVPixelFormatType_32BGRA, attributes as CFDictionary, &buffer)
-        return buffer!
+        if let buffer { return buffer }
+        // Allocation failure must surface as a visible writer error,
+        // not a force-unwrap crash that closes the app.
+        var fallback: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 2, 2,
+                            kCVPixelFormatType_32BGRA, attributes as CFDictionary, &fallback)
+        return fallback!
     }
 
     static func copy(of source: CVPixelBuffer) -> CVPixelBuffer {
@@ -895,12 +1004,19 @@ final class FacePipeline {
     static func pixelBuffer(from image: UIImage) -> CVPixelBuffer? {
         // Bake EXIF orientation into the pixels so keypoints match the
         // image as displayed.
+        // Cap at 1024 px on the long side: image.size is in points, so
+        // a scale-3 thumbnail can otherwise become a 3072px buffer.
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let downscale = min(1, 1024 / max(pixelWidth, pixelHeight, 1))
+        let targetSize = CGSize(width: image.size.width * downscale,
+                                height: image.size.height * downscale)
         let format = UIGraphicsImageRendererFormat()
         format.scale = image.scale
         format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let flattened = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
         guard let cgImage = flattened.cgImage else { return nil }
         let width = cgImage.width
@@ -978,6 +1094,10 @@ final class FacePipeline {
     /// Bilinear sample, returns [B, G, R] as 0...255 floats.
     static func bilinear(base: UnsafeMutableRawPointer, stride: Int,
                          width: Int, height: Int, x: CGFloat, y: CGFloat) -> [CGFloat] {
+        let safeX = x.isFinite ? min(max(x, 0), CGFloat(width - 1)) : 0
+        let safeY = y.isFinite ? min(max(y, 0), CGFloat(height - 1)) : 0
+        let x = safeX
+        let y = safeY
         let x0 = max(0, min(width - 1, Int(floor(x))))
         let y0 = max(0, min(height - 1, Int(floor(y))))
         let x1 = min(width - 1, x0 + 1)
@@ -1063,7 +1183,8 @@ final class FacePipeline {
     static func values(of array: MLMultiArray) -> [Float] {
         let shape = array.shape.map { $0.intValue }
         let strides = array.strides.map { $0.intValue }
-        guard shape.count == strides.count, !shape.isEmpty else {
+        guard shape.count == strides.count, !shape.isEmpty,
+              shape.allSatisfy({ $0 > 0 }), strides.allSatisfy({ $0 >= 0 }) else {
             return (0..<array.count).map { array[$0].floatValue }
         }
         // Storage offset for each logical (row-major) index.

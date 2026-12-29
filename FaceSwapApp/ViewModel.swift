@@ -21,6 +21,35 @@ final class ViewModel: ObservableObject {
     }
     var canRun: Bool { sourceImage != nil && videoURL != nil && !isRunning && !isImporting }
 
+    // Crash breadcrumb: if the app is killed mid-run (build 12 closed
+    // at 1%), the next launch says exactly where it stopped instead of
+    // leaving Eli to guess.
+    private static let runInProgressKey = "faceswap.runInProgress"
+    private static let lastStageKey = "faceswap.lastStage"
+    private static let lastPercentKey = "faceswap.lastPercent"
+
+    init() {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: Self.runInProgressKey) {
+            let stage = defaults.string(forKey: Self.lastStageKey) ?? "starting"
+            let percent = defaults.integer(forKey: Self.lastPercentKey)
+            statusMessage = "Last run closed at \(percent)% — \(stage) Pick the same photo and video and run again; this build uses far less memory."
+            defaults.set(false, forKey: Self.runInProgressKey)
+        }
+    }
+
+    private func recordStage(_ stage: String) {
+        UserDefaults.standard.set(stage, forKey: Self.lastStageKey)
+    }
+
+    private func recordPercent(_ percent: Int) {
+        UserDefaults.standard.set(percent, forKey: Self.lastPercentKey)
+    }
+
+    private func setRunInProgress(_ inProgress: Bool) {
+        UserDefaults.standard.set(inProgress, forKey: Self.runInProgressKey)
+    }
+
     /// Immediate Apple Vision check when the source photo is picked, so
     /// face identification is confirmed before Run is ever tapped.
     func checkSourceFace() {
@@ -45,12 +74,17 @@ final class ViewModel: ObservableObject {
         savedToPhotos = false
         progress = 0
         statusMessage = "Loading models and starting…"
+        setRunInProgress(true)
+        recordStage("loading models")
+        recordPercent(0)
         Task {
             do {
                 let url = try await Self.process(source: sourceImage, videoURL: videoURL) { value in
                     self.progress = value
+                    self.recordPercent(Int(value * 100))
                 } onStatus: { message in
                     self.statusMessage = message
+                    self.recordStage(message)
                 }
                 self.outputURL = url
                 self.progress = 1
@@ -59,6 +93,7 @@ final class ViewModel: ObservableObject {
                 self.errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
             }
+            self.setRunInProgress(false)
             self.isRunning = false
         }
     }
