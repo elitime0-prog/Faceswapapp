@@ -115,6 +115,44 @@ struct SimilarityTransform {
     }
 }
 
+/// One-Euro filter (Casiez et al.): smooths landmark jitter when the
+/// face is still but relaxes as it moves, so tracking neither swims
+/// nor lags behind fast motion the way plain EMA smoothing did.
+struct OneEuroFilter {
+    var minCutoff: Double = 1.2
+    var beta: Double = 0.02
+    var derivativeCutoff: Double = 1.0
+    private var previousValue: Double?
+    private var previousDerivative: Double = 0
+
+    mutating func reset() {
+        previousValue = nil
+        previousDerivative = 0
+    }
+
+    mutating func filter(_ value: Double, dt: Double = 1.0 / 30.0) -> Double {
+        guard let previous = previousValue else {
+            previousValue = value
+            return value
+        }
+        let derivative = (value - previous) / max(dt, 0.001)
+        let derivativeAlpha = Self.alpha(cutoff: derivativeCutoff, dt: dt)
+        let smoothedDerivative = derivativeAlpha * derivative
+            + (1 - derivativeAlpha) * previousDerivative
+        previousDerivative = smoothedDerivative
+        let cutoff = minCutoff + beta * abs(smoothedDerivative)
+        let alpha = Self.alpha(cutoff: cutoff, dt: dt)
+        let result = alpha * value + (1 - alpha) * previous
+        previousValue = result
+        return result
+    }
+
+    private static func alpha(cutoff: Double, dt: Double) -> Double {
+        let tau = 1.0 / (2.0 * Double.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+    }
+}
+
 final class FacePipeline {
     /// ArcFace 112x112 five-point reference template (insightface `arcface_dst`).
     static let arcFaceTemplate112: [CGPoint] = [
@@ -123,6 +161,18 @@ final class FacePipeline {
         CGPoint(x: 56.0252, y: 71.7366),
         CGPoint(x: 41.5493, y: 92.3655),
         CGPoint(x: 70.7299, y: 92.2041),
+    ]
+
+    /// arcface_128 five-point template (normalized), the alignment
+    /// HyperSwap/GPEN/XSeg were trained with. Different from scaling
+    /// the 112 template: the face sits smaller in the crop with more
+    /// forehead/chin margin.
+    static let arcFace128TemplateNormalized: [CGPoint] = [
+        CGPoint(x: 0.36167656, y: 0.40387734),
+        CGPoint(x: 0.63696719, y: 0.40235469),
+        CGPoint(x: 0.50019687, y: 0.56044219),
+        CGPoint(x: 0.38710391, y: 0.72160547),
+        CGPoint(x: 0.61507734, y: 0.72034453),
     ]
 
     /// SCRFD is loaded only if Apple Vision fails: Vision found Eli's
@@ -136,20 +186,73 @@ final class FacePipeline {
         return loaded
     }
     private var arcFace: MLModel?
-    private let inswapper: MLModel?
+    // Build 17 engines, all lazy: HyperSwap 1b native 256 is primary,
+    // XSeg occlusion + GPEN enhancer support it, inswapper_128 pixel
+    // boost stays as fallback if HyperSwap is missing or fails. Only
+    // the models a run actually uses get loaded into memory.
+    private var hyperswapStorage: MLModel??
+    private var hyperswap: MLModel? {
+        if let cached = hyperswapStorage { return cached }
+        let loaded = Self.loadModel(named: "hyperswap_1b_256", computeUnits: .all)
+        hyperswapStorage = .some(loaded)
+        return loaded
+    }
+    private var xsegStorage: MLModel??
+    private var xseg: MLModel? {
+        if let cached = xsegStorage { return cached }
+        let loaded = Self.loadModel(named: "xseg_3", computeUnits: .all)
+        xsegStorage = .some(loaded)
+        return loaded
+    }
+    private var gpenStorage: MLModel??
+    private var gpen: MLModel? {
+        if let cached = gpenStorage { return cached }
+        let loaded = Self.loadModel(named: "gpen_bfr_256", computeUnits: .all)
+        gpenStorage = .some(loaded)
+        return loaded
+    }
+    private var inswapperStorage: MLModel??
+    private var inswapper: MLModel? {
+        if let cached = inswapperStorage { return cached }
+        let loaded = Self.loadModel(named: "inswapper_128", computeUnits: .all)
+        inswapperStorage = .some(loaded)
+        return loaded
+    }
+    private var hyperswapDisabled = false
+    private var xsegDisabled = false
+    private var gpenDisabled = false
+    /// Why the fallback engine ran, surfaced in the final status.
+    private(set) var engineFallbackReason: String?
+    private var previousOcclusionMask: [Float]?
+    private var keypointFilters = (0..<10).map { _ in OneEuroFilter() }
+    private var bboxFilters = (0..<4).map { _ in OneEuroFilter() }
 
     /// Highest SCRFD score seen across all detection attempts, shown in
     /// the no-face error so a screenshot tells us how close it got.
     private(set) var lastBestScore: Float = 0
 
-    /// True when inswapper_128 is absent: the aligned source face is pasted
-    /// onto the target instead of running the swap network, so the app
-    /// still builds and runs end to end.
-    var isAlignOnlyMode: Bool { inswapper == nil }
+    /// True when no swap network is bundled: the aligned source face
+    /// is pasted onto the target instead, so the app still runs.
+    var isAlignOnlyMode: Bool {
+        !Self.modelBundled("hyperswap_1b_256") && !Self.modelBundled("inswapper_128")
+    }
+
+    static func modelBundled(_ name: String) -> Bool {
+        Bundle.main.url(forResource: name, withExtension: "mlmodelc") != nil
+    }
+
+    var engineDescription: String {
+        if Self.modelBundled("hyperswap_1b_256") {
+            var parts = ["HyperSwap 256"]
+            if Self.modelBundled("xseg_3") { parts.append("XSeg occlusion") }
+            if Self.modelBundled("gpen_bfr_256") { parts.append("GPEN enhance") }
+            return parts.joined(separator: " + ")
+        }
+        return "inswapper 128 pixel-boost (fallback)"
+    }
 
     init() {
         arcFace = Self.loadModel(named: "ArcFace", computeUnits: .all)
-        inswapper = Self.loadModel(named: "inswapper_128", computeUnits: .all)
     }
 
     private static func loadModel(named name: String,
@@ -202,8 +305,8 @@ final class FacePipeline {
         status("Source face found (\(usableSourceFace.method)). Swapping faces…")
         let sourceAligned128 = align(frame: sourceBuffer, keypoints: usableSourceFace.keypoints, size: 128)
         var sourceEmbedding: [Float]? = nil
-        if inswapper != nil && arcFace != nil {
-            status("Source face found (\(usableSourceFace.method)). Reading the face…")
+        if !isAlignOnlyMode && arcFace != nil {
+            status("Source face found (\(usableSourceFace.method)). Engine: \(engineDescription). Reading the face…")
             sourceEmbedding = try embedding(forAligned112: align(frame: sourceBuffer,
                                                                  keypoints: usableSourceFace.keypoints,
                                                                  size: 112))
@@ -402,7 +505,11 @@ final class FacePipeline {
             throw PipelineError.processingFailed(
                 "no face was found in the target video, so nothing was swapped. Try a clip where a face is clearly visible.")
         }
-        status("Swapped \(swappedFrames) frames. Finishing the video…")
+        if let engineFallbackReason {
+            status("Swapped \(swappedFrames) frames (\(engineFallbackReason)). Finishing the video…")
+        } else {
+            status("Swapped \(swappedFrames) frames. Finishing the video…")
+        }
         let segmentURLs = (0..<segmentCount).map(segmentURL)
         let joinedURL = try await Self.joinSegments(segmentURLs, in: workDirectory)
         let finalURL = await Self.muxAudio(videoURL: joinedURL, originalAsset: asset)
@@ -513,34 +620,32 @@ final class FacePipeline {
         return eyeDistance > 4
     }
 
-    /// Temporal smoothing for tracking: raw per-frame keypoints jitter
-    /// and the swapped face swims. Blend toward the previous frame,
-    /// trusting the new detection more as the face actually moves, and
-    /// snap fully on a big jump (scene cut / fast turn) so smoothing
-    /// never drags the face behind.
-    private static func smoothed(_ face: FaceDetection,
-                                 previous: FaceDetection) -> FaceDetection {
-        let center = CGPoint(x: face.bbox.midX, y: face.bbox.midY)
-        let previousCenter = CGPoint(x: previous.bbox.midX, y: previous.bbox.midY)
-        let jump = hypot(center.x - previousCenter.x, center.y - previousCenter.y)
-        let faceSize = max(face.bbox.width, 1)
-        if jump > faceSize * 0.6 {
-            return face
+    /// Temporal smoothing for tracking: One-Euro filters per keypoint
+    /// coordinate and bbox edge. Still face = heavy smoothing (no
+    /// swimming), fast face = filter opens up (no lag/drag). A big
+    /// jump (scene cut) resets the filters and snaps.
+    private func oneEuroSmoothed(_ face: FaceDetection,
+                                 previous: FaceDetection?) -> FaceDetection {
+        if let previous {
+            let jump = hypot(face.bbox.midX - previous.bbox.midX,
+                             face.bbox.midY - previous.bbox.midY)
+            if jump > max(face.bbox.width, 1) * 0.6 {
+                for i in keypointFilters.indices { keypointFilters[i].reset() }
+                for i in bboxFilters.indices { bboxFilters[i].reset() }
+                previousOcclusionMask = nil
+            }
         }
-        // alpha = weight on the new detection: 0.55 when still,
-        // rising to 0.9 when moving.
-        let alpha = min(0.9, 0.55 + Double(jump / faceSize))
-        let beta = 1 - alpha
-        func blend(_ new: CGFloat, _ old: CGFloat) -> CGFloat {
-            CGFloat(alpha) * new + CGFloat(beta) * old
+        var keypoints: [CGPoint] = []
+        for (index, point) in face.keypoints.enumerated() {
+            let x = keypointFilters[index * 2].filter(Double(point.x))
+            let y = keypointFilters[index * 2 + 1].filter(Double(point.y))
+            keypoints.append(CGPoint(x: x, y: y))
         }
-        let keypoints = zip(face.keypoints, previous.keypoints).map {
-            CGPoint(x: blend($0.x, $1.x), y: blend($0.y, $1.y))
-        }
-        let bbox = CGRect(x: blend(face.bbox.minX, previous.bbox.minX),
-                          y: blend(face.bbox.minY, previous.bbox.minY),
-                          width: blend(face.bbox.width, previous.bbox.width),
-                          height: blend(face.bbox.height, previous.bbox.height))
+        let bbox = CGRect(
+            x: bboxFilters[0].filter(Double(face.bbox.minX)),
+            y: bboxFilters[1].filter(Double(face.bbox.minY)),
+            width: bboxFilters[2].filter(Double(face.bbox.width)),
+            height: bboxFilters[3].filter(Double(face.bbox.height)))
         return FaceDetection(bbox: bbox, keypoints: keypoints,
                              score: face.score, method: face.method)
     }
@@ -558,27 +663,199 @@ final class FacePipeline {
             if let face = detected, !Self.isUsable(face) {
                 detected = nil
             }
-            if let face = detected, let previous = lastFace {
-                detected = Self.smoothed(face, previous: previous)
+            if let face = detected {
+                detected = oneEuroSmoothed(face, previous: lastFace)
             }
             lastDetectedFace = detected
         }
         guard let face = detected ?? lastFace else {
             return (frame, false) // 0 faces: copy frame unchanged
         }
-        // Pixel boost for larger faces: swap at 256 (four polyphase
-        // 128 passes) instead of upscaling a blurry 128 face. Small
-        // faces keep the faster 128 path.
-        let swapSize = face.bbox.width > 170 ? 256 : 128
-        let transform = Self.alignmentTransform(keypoints: face.keypoints, size: swapSize)
-        let swapped: CVPixelBuffer
         if let sourceEmbedding {
+            // Primary: HyperSwap native 256 + XSeg occlusion + GPEN.
+            if !hyperswapDisabled, Self.modelBundled("hyperswap_1b_256") {
+                do {
+                    let transform = Self.alignmentTransform(
+                        keypoints: face.keypoints, size: 256, useArcFace128: true)
+                    let alignedTarget = align(frame: frame, keypoints: face.keypoints,
+                                              size: 256, useArcFace128: true)
+                    let (swapped, mask) = try hyperswapSwap(
+                        aligned256: alignedTarget,
+                        sourceEmbedding: sourceEmbedding,
+                        faceWidth: face.bbox.width)
+                    return (paste(swapped: swapped, into: frame,
+                                  transform: transform, occlusionMask: mask), true)
+                } catch {
+                    // Never lose the run to the new engine: fall back to
+                    // the proven inswapper path for the rest of the job.
+                    hyperswapDisabled = true
+                    engineFallbackReason = "HyperSwap failed (\(error.localizedDescription)); inswapper fallback used"
+                }
+            }
+            // Fallback: inswapper pixel boost for larger faces, plain
+            // 128 for small ones (build 16 path).
+            let swapSize = face.bbox.width > 170 ? 256 : 128
+            let transform = Self.alignmentTransform(keypoints: face.keypoints, size: swapSize)
             let alignedTarget = align(frame: frame, keypoints: face.keypoints, size: swapSize)
-            swapped = try swap(aligned: alignedTarget, sourceEmbedding: sourceEmbedding, size: swapSize)
-        } else {
-            swapped = sourceAligned128 // align-only fallback
+            let swapped = try swap(aligned: alignedTarget,
+                                   sourceEmbedding: sourceEmbedding, size: swapSize)
+            return (paste(swapped: swapped, into: frame, transform: transform), true)
         }
-        return (paste(swapped: swapped, into: frame, transform: transform), true)
+        // Align-only fallback (no swap model bundled).
+        let transform = Self.alignmentTransform(keypoints: face.keypoints, size: 128)
+        return (paste(swapped: sourceAligned128, into: frame, transform: transform), true)
+    }
+
+    // MARK: - HyperSwap 1b 256 + XSeg occlusion + GPEN enhance (build 17)
+
+    /// Native 256 swap. Returns the swapped crop and the XSeg
+    /// occlusion mask (256x256, 1 = swap allowed) computed on the
+    /// ORIGINAL aligned crop, so hands/food in front of the face keep
+    /// their original pixels instead of phasing through.
+    private func hyperswapSwap(aligned256: CVPixelBuffer,
+                               sourceEmbedding: [Float],
+                               faceWidth: CGFloat) throws -> (CVPixelBuffer, [Float]?) {
+        guard let hyperswap else {
+            throw PipelineError.modelMissing("hyperswap_1b_256.mlmodelc")
+        }
+        let mask = xsegDisabled ? nil : occlusionMask(aligned256: aligned256)
+        let target = try Self.multiArray(from: aligned256) { (Float($0) / 255.0 - 0.5) / 0.5 }
+        let source = try MLMultiArray(shape: [1, 512], dataType: .float32)
+        for (i, value) in sourceEmbedding.enumerated() { source[i] = NSNumber(value: value) }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "source": MLFeatureValue(multiArray: source),
+            "target": MLFeatureValue(multiArray: target),
+        ])
+        let output = try hyperswap.prediction(from: provider)
+        guard let array = output.featureValue(for: "output")?.multiArrayValue else {
+            throw PipelineError.processingFailed("hyperswap output must be named output")
+        }
+        let raw = Self.values(of: array)
+        guard raw.count >= 3 * 256 * 256, raw.allSatisfy({ $0.isFinite }) else {
+            throw PipelineError.processingFailed("hyperswap produced invalid output")
+        }
+        var values = Array(raw.prefix(3 * 256 * 256)).map { min(1, max(0, $0 * 0.5 + 0.5)) }
+        // GPEN enhance at moderate blend, only when the face is large
+        // enough for the detail to be visible (it costs a second
+        // network pass and frame-independent restorers can flicker).
+        if !gpenDisabled, faceWidth > 120, Self.modelBundled("gpen_bfr_256") {
+            if let enhanced = try? gpenEnhance(values: values) {
+                values = Self.blendEnhancer(swapped: values, enhanced: enhanced, size: 256)
+            } else {
+                gpenDisabled = true
+            }
+        }
+        // Gentler color/detail pass than the blurry 128 path needed;
+        // mouth-occlusion preservation inside enhance() still applies.
+        let enhanced = Self.enhance(swapped: values, alignedTarget: aligned256, size: 256,
+                                    colorBlend: 0.5, detailStrength: 0.25, unsharpStrength: 0.35)
+        return (Self.pixelBuffer(fromPlanarRGB: enhanced, size: 256), mask)
+    }
+
+    /// XSeg soft mask on the original crop: blur, clip [0.5, 1],
+    /// remap to [0, 1] (erodes/sharpens the veto), then temporal
+    /// hysteresis — a new occluder cuts immediately, the mask only
+    /// re-opens gradually so edges do not flicker.
+    private func occlusionMask(aligned256: CVPixelBuffer) -> [Float]? {
+        guard Self.modelBundled("xseg_3"), let xseg else { return nil }
+        do {
+            let input = try Self.nhwcBGRArray(from: aligned256)
+            let provider = try MLDictionaryFeatureProvider(
+                dictionary: ["input": MLFeatureValue(multiArray: input)])
+            let output = try xseg.prediction(from: provider)
+            guard let array = output.featureValue(for: "output")?.multiArrayValue else {
+                xsegDisabled = true
+                return nil
+            }
+            var mask = Self.values(of: array)
+            guard mask.count >= 256 * 256, mask.allSatisfy({ $0.isFinite }) else {
+                xsegDisabled = true
+                return nil
+            }
+            mask = Array(mask.prefix(256 * 256))
+            mask = Self.boxBlurSingleChannel(mask, size: 256, radius: 5, passes: 2)
+            mask = mask.map { (min(1, max(0.5, $0)) - 0.5) * 2 }
+            if let previous = previousOcclusionMask, previous.count == mask.count {
+                for i in mask.indices {
+                    mask[i] = min(mask[i], previous[i] + 0.25)
+                }
+            }
+            previousOcclusionMask = mask
+            return mask
+        } catch {
+            xsegDisabled = true
+            return nil
+        }
+    }
+
+    private func gpenEnhance(values: [Float]) throws -> [Float] {
+        guard let gpen else { throw PipelineError.modelMissing("gpen_bfr_256.mlmodelc") }
+        let input = try Self.multiArray(fromPlanarRGB: values, size: 256) { ($0 - 0.5) / 0.5 }
+        let provider = try MLDictionaryFeatureProvider(
+            dictionary: ["input": MLFeatureValue(multiArray: input)])
+        let output = try gpen.prediction(from: provider)
+        guard let array = output.featureValue(for: "output")?.multiArrayValue else {
+            throw PipelineError.processingFailed("gpen output must be named output")
+        }
+        let raw = Self.values(of: array)
+        guard raw.count >= 3 * 256 * 256, raw.allSatisfy({ $0.isFinite }) else {
+            throw PipelineError.processingFailed("gpen produced invalid output")
+        }
+        return Array(raw.prefix(3 * 256 * 256)).map { min(1, max(0, $0 * 0.5 + 0.5)) }
+    }
+
+    /// Blend the enhancer in at ~50%, tapered at the crop edge and
+    /// reduced over eyes/mouth where restorers drift identity most.
+    private static func blendEnhancer(swapped: [Float], enhanced: [Float], size: Int) -> [Float] {
+        let plane = size * size
+        var result = swapped
+        for y in 0..<size {
+            let ny = (Float(y) - Float(size) / 2) / (Float(size) * 0.46)
+            let eyeBand = y > size * 32 / 100 && y < size * 48 / 100
+            let mouthBand = y > size * 66 / 100 && y < size * 84 / 100
+            for x in 0..<size {
+                let nx = (Float(x) - Float(size) / 2) / (Float(size) * 0.42)
+                let r2 = nx * nx + ny * ny
+                guard r2 < 1 else { continue }
+                var weight = 0.5 * min(1, max(0, (1 - sqrt(r2)) / 0.3))
+                if eyeBand || mouthBand { weight *= 0.5 }
+                let index = y * size + x
+                for channel in 0..<3 {
+                    let i = channel * plane + index
+                    result[i] = result[i] * (1 - weight) + enhanced[i] * weight
+                }
+            }
+        }
+        return result
+    }
+
+    private static func boxBlurSingleChannel(_ values: [Float], size: Int,
+                                             radius: Int, passes: Int) -> [Float] {
+        var current = values
+        for _ in 0..<passes {
+            var horizontal = current
+            for y in 0..<size {
+                for x in 0..<size {
+                    var sum: Float = 0
+                    for dx in -radius...radius {
+                        sum += current[y * size + min(size - 1, max(0, x + dx))]
+                    }
+                    horizontal[y * size + x] = sum / Float(2 * radius + 1)
+                }
+            }
+            var blurred = horizontal
+            for y in 0..<size {
+                for x in 0..<size {
+                    var sum: Float = 0
+                    for dy in -radius...radius {
+                        sum += horizontal[min(size - 1, max(0, y + dy)) * size + x]
+                    }
+                    blurred[y * size + x] = sum / Float(2 * radius + 1)
+                }
+            }
+            current = blurred
+        }
+        return current
     }
 
     // MARK: - Detection (Apple Vision first, SCRFD backup, manual last resort)
@@ -949,15 +1226,25 @@ final class FacePipeline {
 
     // MARK: - Alignment
 
-    static func alignmentTransform(keypoints: [CGPoint], size: Int) -> SimilarityTransform {
-        let scale = CGFloat(size) / 112.0
-        let template = arcFaceTemplate112.map { CGPoint(x: $0.x * scale, y: $0.y * scale) }
+    static func alignmentTransform(keypoints: [CGPoint], size: Int,
+                                   useArcFace128: Bool = false) -> SimilarityTransform {
+        let template: [CGPoint]
+        if useArcFace128 {
+            template = arcFace128TemplateNormalized.map {
+                CGPoint(x: $0.x * CGFloat(size), y: $0.y * CGFloat(size))
+            }
+        } else {
+            let scale = CGFloat(size) / 112.0
+            template = arcFaceTemplate112.map { CGPoint(x: $0.x * scale, y: $0.y * scale) }
+        }
         return SimilarityTransform.estimate(src: keypoints, dst: template)
     }
 
-    func align(frame: CVPixelBuffer, keypoints: [CGPoint], size: Int) -> CVPixelBuffer {
+    func align(frame: CVPixelBuffer, keypoints: [CGPoint], size: Int,
+               useArcFace128: Bool = false) -> CVPixelBuffer {
         Self.warp(source: frame,
-                  transform: Self.alignmentTransform(keypoints: keypoints, size: size),
+                  transform: Self.alignmentTransform(keypoints: keypoints, size: size,
+                                                     useArcFace128: useArcFace128),
                   width: size, height: size)
     }
 
@@ -1088,7 +1375,10 @@ final class FacePipeline {
     /// All in 0...1 planar RGB.
     private static func enhance(swapped: [Float],
                                 alignedTarget: CVPixelBuffer,
-                                size: Int) -> [Float] {
+                                size: Int,
+                                colorBlend: Float = 0.7,
+                                detailStrength: Float = 0.55,
+                                unsharpStrength: Float = 0.9) -> [Float] {
         let plane = size * size
         guard swapped.count >= 3 * plane,
               let target = planarRGB(from: alignedTarget, size: size) else {
@@ -1134,18 +1424,18 @@ final class FacePipeline {
             let targetStd = sqrt(targetVar / weightSum)
             let gain = swappedStd > 0.001
                 ? min(1.3, max(0.7, targetStd / swappedStd)) : 1
-            // Blend the correction at 70% so identity color is not erased.
+            // Blend the correction partially so identity color is not erased.
             for index in (channel * plane)..<((channel + 1) * plane) {
                 let corrected = (result[index] - swappedMean) * gain + targetMean
-                result[index] = result[index] * 0.3 + corrected * 0.7
+                result[index] = result[index] * (1 - colorBlend) + corrected * colorBlend
             }
         }
 
         let blurredSwapped = boxBlur(result, size: size, radius: 2)
         let blurredTarget = boxBlur(target, size: size, radius: 2)
         for index in result.indices {
-            let unsharp = (result[index] - blurredSwapped[index]) * 0.9
-            let detail = (target[index] - blurredTarget[index]) * 0.55
+            let unsharp = (result[index] - blurredSwapped[index]) * unsharpStrength
+            let detail = (target[index] - blurredTarget[index]) * detailStrength
             result[index] = min(1, max(0, result[index] + unsharp + detail))
         }
 
@@ -1319,7 +1609,9 @@ final class FacePipeline {
 
     // MARK: - Paste back with feathered elliptical mask
 
-    func paste(swapped: CVPixelBuffer, into frame: CVPixelBuffer, transform: SimilarityTransform) -> CVPixelBuffer {
+    func paste(swapped: CVPixelBuffer, into frame: CVPixelBuffer,
+               transform: SimilarityTransform,
+               occlusionMask: [Float]? = nil) -> CVPixelBuffer {
         let width = CVPixelBufferGetWidth(frame)
         let height = CVPixelBufferGetHeight(frame)
         let result = Self.copy(of: frame)
@@ -1375,7 +1667,26 @@ final class FacePipeline {
                 let ny = (p.y - center) / radiusY
                 let r = sqrt(nx * nx + ny * ny)
                 guard r < 1 else { continue }
-                let alpha = min(1, max(0, (1 - r) / feather))
+                var alpha = min(1, max(0, (1 - r) / feather))
+                // XSeg occlusion veto: alpha = min(box/ellipse, xseg),
+                // sampled bilinearly in aligned-crop space.
+                if let occlusionMask {
+                    let maskSize = Int(size)
+                    if occlusionMask.count >= maskSize * maskSize {
+                        let mx = min(max(p.x, 0), size - 1)
+                        let my = min(max(p.y, 0), size - 1)
+                        let x0 = Int(mx), y0 = Int(my)
+                        let x1 = min(maskSize - 1, x0 + 1)
+                        let y1 = min(maskSize - 1, y0 + 1)
+                        let fx = mx - CGFloat(x0), fy = my - CGFloat(y0)
+                        let top = CGFloat(occlusionMask[y0 * maskSize + x0]) * (1 - fx)
+                            + CGFloat(occlusionMask[y0 * maskSize + x1]) * fx
+                        let bottom = CGFloat(occlusionMask[y1 * maskSize + x0]) * (1 - fx)
+                            + CGFloat(occlusionMask[y1 * maskSize + x1]) * fx
+                        alpha = min(alpha, top * (1 - fy) + bottom * fy)
+                    }
+                }
+                guard alpha > 0.001 else { continue }
                 let sample = Self.bilinear(base: srcBase, stride: srcStride,
                                            width: srcW, height: srcH, x: p.x, y: p.y)
                 let offset = x * 4
@@ -1608,6 +1919,59 @@ final class FacePipeline {
             }
         }
         return buffer
+    }
+
+    /// Planar RGB floats -> NCHW MLMultiArray with per-value normalize.
+    static func multiArray(fromPlanarRGB values: [Float], size: Int,
+                           normalize: (Float) -> Float) throws -> MLMultiArray {
+        let array = try MLMultiArray(shape: [1, 3, NSNumber(value: size), NSNumber(value: size)],
+                                     dataType: .float32)
+        let strides = array.strides.map { $0.intValue }
+        let channelStride = strides.count > 1 ? strides[1] : size * size
+        let rowStride = strides.count > 2 ? strides[2] : size
+        let colStride = strides.count > 3 ? strides[3] : 1
+        let pointer = array.dataPointer.assumingMemoryBound(to: Float.self)
+        let plane = size * size
+        for channel in 0..<3 {
+            for y in 0..<size {
+                for x in 0..<size {
+                    pointer[channel * channelStride + y * rowStride + x * colStride] =
+                        normalize(values[channel * plane + y * size + x])
+                }
+            }
+        }
+        return array
+    }
+
+    /// BGRA buffer -> NHWC BGR MLMultiArray in [0, 1] (XSeg input).
+    static func nhwcBGRArray(from buffer: CVPixelBuffer) throws -> MLMultiArray {
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let array = try MLMultiArray(
+            shape: [1, NSNumber(value: height), NSNumber(value: width), 3],
+            dataType: .float32)
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+            throw PipelineError.processingFailed("could not read pixel buffer")
+        }
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let strides = array.strides.map { $0.intValue }
+        let rowStride = strides.count > 1 ? strides[1] : width * 3
+        let colStride = strides.count > 2 ? strides[2] : 3
+        let channelStride = strides.count > 3 ? strides[3] : 1
+        let pointer = array.dataPointer.assumingMemoryBound(to: Float.self)
+        for y in 0..<height {
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<width {
+                let offset = x * 4
+                let index = y * rowStride + x * colStride
+                pointer[index] = Float(row[offset]) / 255.0                    // B
+                pointer[index + channelStride] = Float(row[offset + 1]) / 255.0 // G
+                pointer[index + 2 * channelStride] = Float(row[offset + 2]) / 255.0 // R
+            }
+        }
+        return array
     }
 
     /// Flatten an MLMultiArray to [Float] in logical row-major order,

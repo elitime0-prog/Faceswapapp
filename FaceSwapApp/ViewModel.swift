@@ -19,7 +19,8 @@ final class ViewModel: ObservableObject {
     // Models are loaded lazily inside the detached run task: loading
     // ~300 MB of CoreML models in init() froze the UI on a white screen.
     var isAlignOnlyMode: Bool {
-        Bundle.main.url(forResource: "inswapper_128", withExtension: "mlmodelc") == nil
+        Bundle.main.url(forResource: "hyperswap_1b_256", withExtension: "mlmodelc") == nil
+            && Bundle.main.url(forResource: "inswapper_128", withExtension: "mlmodelc") == nil
     }
     var canRun: Bool { sourceImage != nil && videoURL != nil && !isRunning && !isImporting }
 

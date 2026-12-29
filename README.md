@@ -5,12 +5,16 @@ OpenCV + insightface face-swap pipeline to 100% on-device CoreML.
 No Python at runtime, no backend, no network calls, no third-party
 Swift packages. XcodeGen is used only to generate the Xcode project.
 
-Pipeline per frame: decode with AVAssetReader → detect face bbox +
-5 keypoints with SCRFD (buffalo_l) → align to 112×112 (ArcFace) /
-128×128 (inswapper) with the standard ArcFace similarity transform →
-swap with inswapper_128 using the source face's ArcFace embedding →
-paste back with a feathered elliptical mask → re-encode with
-AVAssetWriter (H.264, same resolution and frame rate as the input).
+Pipeline per frame (build 17): decode with AVAssetReader → detect face
+bbox + 5 keypoints with Apple Vision (SCRFD backup), One-Euro landmark
+smoothing → align to 256×256 with the arcface_128 template → XSeg
+occlusion mask on the original crop → swap with HyperSwap 1b at native
+256 using the source face's ArcFace embedding → GPEN-BFR-256 enhance
+(~50% blend, larger faces) → color/detail/mouth-occlusion pass → paste
+back with alpha = min(feathered ellipse, XSeg mask) → re-encode with
+AVAssetWriter (H.264). Processing is checkpointed in 3-second segments
+with Resume after the app is killed. If HyperSwap is missing or fails
+at runtime, the pipeline falls back to inswapper_128 pixel-boost.
 
 Edge cases: 0 faces in a frame → frame copied unchanged; more than
 1 face → only the largest is swapped; no face in the source image →
@@ -49,8 +53,11 @@ The `FaceSwapApp/Models/` folder is not committed — only
 `Tools/models.lock` is. You generate the models locally with the
 script below.
 
-Licensing: insightface buffalo_l and inswapper_128 are released for
-non-commercial research use only. Do not ship them in a commercial app.
+Licensing (personal, non-commercial use only): insightface buffalo_l
+and inswapper_128 are non-commercial research; HyperSwap is
+ResearchRAIL; XSeg is GPL-3.0; GPEN is non-commercial. Do not ship
+them in a commercial app. Implemented from the models' I/O contracts;
+no FaceFusion code is copied (OpenRAIL-AS).
 
 ## Build
 

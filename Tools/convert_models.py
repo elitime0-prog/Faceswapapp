@@ -2,8 +2,9 @@
 """
 One-time model conversion, run on a Mac (see README.md).
 
-Downloads insightface buffalo_l (SCRFD det_10g + ArcFace w600k_r50) and
-inswapper_128.onnx, rewrites each ONNX graph so its tensor names match what
+Downloads insightface buffalo_l (SCRFD det_10g + ArcFace w600k_r50),
+inswapper_128.onnx, HyperSwap 1b_256, XSeg 3 and GPEN-BFR-256, rewrites
+each ONNX graph so its tensor names match what
 the Swift code expects, converts to CoreML (mlprogram, float16) with
 coremltools 7.x, compiles to .mlmodelc with `xcrun coremlc`, copies the
 bundles into FaceSwapApp/Models/, and records sha256 hashes in
@@ -21,14 +22,29 @@ Tensor contract with FacePipeline.swift:
                   embedding: the inswapper emap projection
                   (latent = normalize(embedding @ emap)) is baked into the
                   converted graph, exactly as insightface does at runtime.
+  hyperswap_1b_256: inputs "source" [1, 512] (L2-normalized ArcFace
+                  embedding, direct, no emap), "target" [1, 3, 256, 256]
+                  RGB normalized to [-1, 1]; outputs "output"
+                  [1, 3, 256, 256] in [-1, 1] and "mask" [1, 1, 256, 256].
+                  Native 256 swapper (build 17 primary engine).
+  xseg_3:         input "input" [1, 256, 256, 3] NHWC BGR in [0, 1],
+                  output "output" [1, 256, 256, 1] soft occlusion mask,
+                  computed on the ORIGINAL aligned crop so hands/food in
+                  front of the face veto the swap there.
+  gpen_bfr_256:   input "input" [1, 3, 256, 256] RGB in [-1, 1],
+                  output "output" [1, 3, 256, 256] in [-1, 1].
+                  Face enhancer, blended ~50% in Swift.
 
 Note: coremltools 7.x no longer ships an ONNX frontend, so conversion goes
 ONNX -> PyTorch (onnx2torch) -> CoreML (coremltools). If a future
 coremltools restores direct ONNX conversion this script still works via
 the PyTorch path.
 
-Model licensing: insightface buffalo_l and inswapper_128 are released for
-non-commercial research use only. Do not ship them in a commercial app.
+Model licensing (personal, non-commercial use only): insightface
+buffalo_l and inswapper_128 are non-commercial research; HyperSwap is
+ResearchRAIL; XSeg is GPL-3.0; GPEN is non-commercial. Do not ship them
+in a commercial app. Implemented from the models' I/O contracts; no
+FaceFusion code is copied (OpenRAIL-AS).
 """
 
 from __future__ import annotations
@@ -60,6 +76,34 @@ INSWAPPER_URLS = [
     "https://github.com/deepinsight/insightface/releases/download/v0.7/inswapper_128.onnx",
     "https://github.com/deepinsight/insightface/releases/download/model-zoo/inswapper_128.onnx",
 ]
+
+# Build 17 models (FaceFusion model asset mirrors).
+EXTRA_MODELS = {
+    "hyperswap_1b_256.onnx": [
+        "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1b_256.onnx",
+    ],
+    "xseg_3.onnx": [
+        "https://huggingface.co/facefusion/models-3.2.0/resolve/main/xseg_3.onnx",
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.2.0/xseg_3.onnx",
+    ],
+    "gpen_bfr_256.onnx": [
+        "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_256.onnx",
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gpen_bfr_256.onnx",
+    ],
+}
+
+
+def download_first(urls: list[str], destination: Path) -> Path:
+    if destination.exists() and destination.stat().st_size > 0:
+        return destination
+    errors = []
+    for url in urls:
+        try:
+            return download(url, destination)
+        except Exception as exc:  # noqa: BLE001 - try the next mirror
+            errors.append(f"{url}: {exc}")
+    raise SystemExit(f"Could not download {destination.name}:\n  " + "\n  ".join(errors))
 
 
 def download(url: str, destination: Path) -> Path:
@@ -193,6 +237,462 @@ def prepare_inswapper(source: Path) -> Path:
     return out
 
 
+def cast_fp16_to_fp32(model: onnx.ModelProto) -> int:
+    """HyperSwap ships fp16 weights and casts inputs to fp16; CPU
+    bilinear Resize has no Half kernel in the torch path, so lift the
+    graph to fp32. CoreML conversion still emits fp16."""
+    import numpy as np
+    from onnx import numpy_helper
+
+    count = 0
+    for init in model.graph.initializer:
+        if init.data_type == TensorProto.FLOAT16:
+            array = numpy_helper.to_array(init).astype(np.float32)
+            init.CopyFrom(numpy_helper.from_array(array, name=init.name))
+            count += 1
+    for node in model.graph.node:
+        if node.op_type == "Constant":
+            for attr in node.attribute:
+                if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT16:
+                    array = numpy_helper.to_array(attr.t).astype(np.float32)
+                    attr.t.CopyFrom(numpy_helper.from_array(array))
+                    count += 1
+        if node.op_type == "Cast":
+            for attr in node.attribute:
+                if attr.name == "to" and attr.i == TensorProto.FLOAT16:
+                    attr.i = TensorProto.FLOAT
+                    count += 1
+    return count
+
+
+def fold_constants(model: onnx.ModelProto) -> int:
+    """Constant-fold subgraphs whose inputs are all known (GPEN's
+    StyleGAN weight reshapes etc.) so onnx2torch sees plain
+    initializers where it requires them."""
+    import numpy as np
+    from onnx import numpy_helper
+
+    graph = model.graph
+    values = {}
+    for init in graph.initializer:
+        try:
+            values[init.name] = numpy_helper.to_array(init)
+        except Exception:  # noqa: BLE001
+            pass
+    folded: set[int] = set()
+
+    def attrs(node):
+        return {a.name: helper.get_attribute_value(a) for a in node.attribute}
+
+    changed = True
+    while changed:
+        changed = False
+        for node in graph.node:
+            if id(node) in folded or not node.output:
+                continue
+            if all(o in values for o in node.output):
+                continue
+            if node.op_type == "Constant":
+                attr = attrs(node)
+                if "value" in attr:
+                    values[node.output[0]] = numpy_helper.to_array(attr["value"])
+                    folded.add(id(node))
+                    changed = True
+                continue
+            if not all((i == "" or i in values) for i in node.input):
+                continue
+            ins = [values[i] if i else None for i in node.input]
+            attr = attrs(node)
+            out = None
+            try:
+                if node.op_type == "Reshape":
+                    out = np.reshape(ins[0], tuple(int(x) for x in ins[1]))
+                elif node.op_type == "Slice":
+                    starts, ends = ins[1], ins[2]
+                    axes = ins[3] if len(ins) > 3 and ins[3] is not None else np.arange(len(starts))
+                    steps = ins[4] if len(ins) > 4 and ins[4] is not None else np.ones_like(starts)
+                    slices = [slice(None)] * ins[0].ndim
+                    for start, end, axis, step in zip(starts, ends, axes, steps):
+                        slices[int(axis)] = slice(int(start), int(end), int(step))
+                    out = ins[0][tuple(slices)]
+                elif node.op_type == "Transpose":
+                    out = np.transpose(ins[0], attr.get("perm"))
+                elif node.op_type == "Unsqueeze":
+                    axes = ins[1] if len(ins) > 1 and ins[1] is not None else attr["axes"]
+                    out = np.expand_dims(ins[0], tuple(int(x) for x in np.atleast_1d(axes)))
+                elif node.op_type == "Squeeze":
+                    axes = ins[1] if len(ins) > 1 and ins[1] is not None else attr.get("axes")
+                    out = np.squeeze(ins[0], tuple(int(x) for x in np.atleast_1d(axes))
+                                     if axes is not None else None)
+                elif node.op_type == "Concat":
+                    out = np.concatenate(ins, axis=attr["axis"])
+                elif node.op_type == "Gather":
+                    out = np.take(ins[0], ins[1], axis=attr.get("axis", 0))
+                elif node.op_type == "Cast":
+                    dtype = {1: np.float32, 6: np.int32, 7: np.int64,
+                             10: np.float16, 11: np.float64}.get(attr["to"])
+                    if dtype:
+                        out = ins[0].astype(dtype)
+                elif node.op_type == "Identity":
+                    out = ins[0]
+                elif node.op_type == "Shape":
+                    out = np.array(ins[0].shape, dtype=np.int64)
+                elif node.op_type in ("Add", "Sub", "Mul", "Div"):
+                    out = {"Add": np.add, "Sub": np.subtract,
+                           "Mul": np.multiply, "Div": np.divide}[node.op_type](ins[0], ins[1])
+                elif node.op_type == "Tile":
+                    out = np.tile(ins[0], tuple(int(x) for x in ins[1]))
+                elif node.op_type == "Expand":
+                    out = np.broadcast_to(ins[0], tuple(int(x) for x in ins[1])).copy()
+            except Exception:  # noqa: BLE001 - leave unfolded
+                out = None
+            if out is not None:
+                values[node.output[0]] = np.asarray(out)
+                folded.add(id(node))
+                changed = True
+    remaining = [n for n in graph.node if id(n) not in folded]
+    used = {i for n in remaining for i in n.input if i}
+    existing = {i.name for i in graph.initializer}
+    for name in used:
+        if name in values and name not in existing:
+            array = np.ascontiguousarray(values[name])
+            tensor = numpy_helper.from_array(array, name=name)
+            graph.initializer.append(tensor)
+            graph.input.append(helper.make_tensor_value_info(
+                name, tensor.data_type, list(array.shape)))
+    del graph.node[:]
+    graph.node.extend(remaining)
+    del graph.value_info[:]
+    return len(folded)
+
+
+def fix_rank6_upsample(model: onnx.ModelProto) -> int:
+    """GPEN (TF export) zero-insert upsamples via Reshape to rank 6
+    [1,H,1,W,1,C] -> Pad -> Reshape back; CoreML rejects rank > 5.
+    Replace each triple with Transpose + nearest Resize + pattern Mul
+    + Transpose (Identity when the pad is all zeros)."""
+    import numpy as np
+    from onnx import numpy_helper
+
+    graph = model.graph
+    inits = {i.name: i for i in graph.initializer}
+
+    def init_array(name):
+        return numpy_helper.to_array(inits[name]) if name in inits else None
+
+    consumers: dict[str, list] = {}
+    for node in graph.node:
+        for name in node.input:
+            consumers.setdefault(name, []).append(node)
+    remove: set[int] = set()
+    replacements: dict[int, list] = {}
+    counter = 0
+    for node in list(graph.node):
+        if node.op_type != "Reshape" or len(node.input) < 2:
+            continue
+        shape = init_array(node.input[1])
+        if shape is None or len(shape) != 6 or shape[2] != 1 or shape[4] != 1:
+            continue
+        pad_list = consumers.get(node.output[0], [])
+        if len(pad_list) != 1 or pad_list[0].op_type != "Pad":
+            continue
+        pad = pad_list[0]
+        pads = init_array(pad.input[1])
+        if pads is None or len(pads) != 12:
+            continue
+        reshape2_list = consumers.get(pad.output[0], [])
+        if len(reshape2_list) != 1 or reshape2_list[0].op_type != "Reshape":
+            continue
+        reshape2 = reshape2_list[0]
+        shape2 = init_array(reshape2.input[1])
+        if shape2 is None or len(shape2) != 4:
+            continue
+        height, width = int(shape[1]), int(shape[3])
+        a, b = int(pads[2]), int(pads[8])
+        c, d = int(pads[4]), int(pads[10])
+        if any(int(pads[i]) != 0 for i in range(12) if i not in (2, 4, 8, 10)):
+            continue
+        ph, pw = 1 + a + b, 1 + c + d
+        if int(shape2[1]) != height * ph or int(shape2[2]) != width * pw:
+            continue
+        counter += 1
+        src, dst = node.input[0], reshape2.output[0]
+        if ph == 1 and pw == 1:
+            nodes = [helper.make_node("Identity", inputs=[src], outputs=[dst],
+                                      name=f"rank6_fix_{counter}")]
+        else:
+            prefix = f"rank6_fix_{counter}"
+            pattern = np.zeros((1, 1, ph, pw), dtype=np.float32)
+            pattern[0, 0, a, c] = 1
+            graph.initializer.append(numpy_helper.from_array(
+                np.array([1, 1, ph, pw], dtype=np.float32), name=prefix + "_scales"))
+            graph.initializer.append(numpy_helper.from_array(
+                np.array([], dtype=np.float32), name=prefix + "_roi"))
+            graph.initializer.append(numpy_helper.from_array(pattern, name=prefix + "_pattern"))
+            graph.initializer.append(numpy_helper.from_array(
+                np.array([1, 1, height, width], dtype=np.int64), name=prefix + "_tile"))
+            nodes = [
+                helper.make_node("Transpose", inputs=[src], outputs=[prefix + "_nchw"],
+                                 name=prefix + "_t1", perm=[0, 3, 1, 2]),
+                helper.make_node("Resize", inputs=[prefix + "_nchw", prefix + "_roi",
+                                                   prefix + "_scales"],
+                                 outputs=[prefix + "_up"], name=prefix + "_resize", mode="nearest"),
+                helper.make_node("Tile", inputs=[prefix + "_pattern", prefix + "_tile"],
+                                 outputs=[prefix + "_mask"], name=prefix + "_tile_node"),
+                helper.make_node("Mul", inputs=[prefix + "_up", prefix + "_mask"],
+                                 outputs=[prefix + "_masked"], name=prefix + "_mul"),
+                helper.make_node("Transpose", inputs=[prefix + "_masked"], outputs=[dst],
+                                 name=prefix + "_t2", perm=[0, 2, 3, 1]),
+            ]
+        replacements[id(node)] = nodes
+        remove.add(id(pad))
+        remove.add(id(reshape2))
+    new_nodes = []
+    for node in graph.node:
+        if id(node) in replacements:
+            new_nodes.extend(replacements[id(node)])
+        elif id(node) in remove:
+            continue
+        else:
+            new_nodes.append(node)
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    del graph.value_info[:]
+    return counter
+
+
+def prepare_hyperswap(source: Path) -> Path:
+    model = onnx.load(str(source))
+    cast = cast_fp16_to_fp32(model)
+    print(f"  hyperswap: lifted {cast} fp16 tensors/casts to fp32 for conversion")
+    set_input_shape(model, "source", [1, 512])
+    set_input_shape(model, "target", [1, 3, 256, 256])
+    out = BUILD / "hyperswap_1b_256.onnx"
+    onnx.save(model, str(out))
+    return out
+
+
+def prepare_xseg(source: Path) -> Path:
+    """XSeg ConvTranspose pads [0,0,1,1] (asymmetric) are not
+    implemented in onnx2torch; zero pads + Slice off the extra
+    row/column is exactly equivalent."""
+    model = onnx.load(str(source))
+    graph = model.graph
+    for name, vals in [("xseg_slice_starts", [0, 0]),
+                       ("xseg_slice_ends", [-1, -1]),
+                       ("xseg_slice_axes", [2, 3])]:
+        graph.initializer.append(helper.make_tensor(name, TensorProto.INT64, [2], vals))
+    new_nodes = []
+    for node in graph.node:
+        if node.op_type == "ConvTranspose":
+            pads = None
+            for attr in node.attribute:
+                if attr.name == "pads":
+                    pads = list(attr.ints)
+            if pads == [0, 0, 1, 1]:
+                for attr in node.attribute:
+                    if attr.name == "pads":
+                        del attr.ints[:]
+                        attr.ints.extend([0, 0, 0, 0])
+                original = node.output[0]
+                node.output[0] = original + "_preslice"
+                new_nodes.append(node)
+                new_nodes.append(helper.make_node(
+                    "Slice",
+                    inputs=[original + "_preslice", "xseg_slice_starts",
+                            "xseg_slice_ends", "xseg_slice_axes"],
+                    outputs=[original], name=original + "_slice"))
+                continue
+        new_nodes.append(node)
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    for value_info in list(graph.input) + list(graph.output):
+        dims = value_info.type.tensor_type.shape.dim
+        if dims:
+            dims[0].ClearField("dim_param")
+            dims[0].dim_value = 1
+    out = BUILD / "xseg_3.onnx"
+    onnx.save(model, str(out))
+    return out
+
+
+def prepare_gpen(source: Path) -> Path:
+    model = onnx.load(str(source))
+    folded = fold_constants(model)
+    fixed = fix_rank6_upsample(model)
+    print(f"  gpen: folded {folded} constant nodes, replaced {fixed} rank-6 upsamples")
+    set_input_shape(model, "input", [1, 3, 256, 256])
+    out = BUILD / "gpen_bfr_256.onnx"
+    onnx.save(model, str(out))
+    return out
+
+
+def install_onnx2torch_patches() -> None:
+    """onnx2torch 1.5.13 gaps hit by the build 17 graphs, patched in
+    place (pinned version in requirements.txt):
+    - Conv/ConvTranspose with dynamic (modulated) weights: GPEN.
+      CoreML conv_transpose also requires const weights, so dynamic
+      transposed convs decompose to zero-insert + flipped conv2d.
+    - Pad with tensor constant value; ReduceSum keepdim int;
+      Min/Max via broadcast_to (no CoreML frontend support);
+      ConstantOfShape via torch.full (same)."""
+    import torch
+    import torch.nn.functional as F
+    from torch import nn
+    from onnx2torch.node_converters import registry
+    from onnx2torch.utils.common import OnnxMapping, OperationConverterResult
+    from onnx2torch.utils.padding import onnx_auto_pad_to_torch_padding
+
+    class DynamicConv2d(nn.Module):
+        def __init__(self, transpose, stride, padding, dilation, groups, output_padding):
+            super().__init__()
+            self.transpose = transpose
+            self.stride = tuple(stride)
+            self.padding = tuple(padding)
+            self.dilation = tuple(dilation)
+            self.groups = groups
+            self.output_padding = tuple(output_padding)
+
+        def forward(self, x, weight, bias=None):
+            if self.transpose:
+                sh, sw = self.stride
+                _, _, h, w = x.shape
+                up = F.interpolate(x, scale_factor=(sh, sw), mode="nearest")
+                pattern = F.pad(torch.ones(1, 1, 1, 1, dtype=x.dtype), (0, sw - 1, 0, sh - 1))
+                up = up * pattern.repeat(1, 1, h, w)
+                up = up[:, :, :((h - 1) * sh + 1), :((w - 1) * sw + 1)]
+                kh, kw = weight.shape[2], weight.shape[3]
+                pad_h = (kh - 1) * self.dilation[0] - self.padding[0]
+                pad_w = (kw - 1) * self.dilation[1] - self.padding[1]
+                up = F.pad(up, (pad_w, pad_w, pad_h, pad_h))
+                conv_weight = weight.permute(1, 0, 2, 3).flip(2, 3)
+                out = F.conv2d(up, conv_weight, bias, 1, 0, self.dilation, self.groups)
+                if self.output_padding != (0, 0):
+                    out = F.pad(out, (0, self.output_padding[1], 0, self.output_padding[0]))
+                return out
+            return F.conv2d(x, weight, bias, self.stride, self.padding,
+                            self.dilation, self.groups)
+
+    for op in ("Conv", "ConvTranspose"):
+        for version in (1, 11):
+            desc = registry.OperationDescription(domain="", operation_type=op, version=version)
+            original = registry._CONVERTER_REGISTRY.get(desc)
+            if original is None:
+                continue
+
+            def make_conv(original=original, op=op):
+                def converter(node, graph):
+                    weight_name = node.input_values[1]
+                    bias_name = node.input_values[2] if len(node.input_values) > 2 else None
+                    if weight_name in graph.initializers and (
+                            bias_name is None or bias_name in graph.initializers):
+                        return original(node, graph)
+                    attrs = node.attributes
+                    padding, pad_module = onnx_auto_pad_to_torch_padding(
+                        onnx_padding=attrs.get("pads", [0, 0, 0, 0]),
+                        auto_pad=attrs.get("auto_pad", "NOTSET"))
+                    if pad_module is not None:
+                        raise NotImplementedError("dynamic conv with asymmetric pad")
+                    module = DynamicConv2d(
+                        op == "ConvTranspose", attrs.get("strides", [1, 1]), padding,
+                        attrs.get("dilations", [1, 1]), attrs.get("group", 1),
+                        attrs.get("output_padding", [0, 0]))
+                    return OperationConverterResult(
+                        torch_module=module,
+                        onnx_mapping=OnnxMapping(inputs=tuple(node.input_values),
+                                                 outputs=node.output_values))
+                return converter
+
+            registry._CONVERTER_REGISTRY[desc] = make_conv()
+
+    class DynamicPad(nn.Module):
+        def __init__(self, mode="constant"):
+            super().__init__()
+            self.mode = mode
+
+        def forward(self, x, pads, constant_value=0.0):
+            from onnx2torch.node_converters.pad import (
+                _onnx_padding_to_torch, _torch_padding_to_mode_format)
+            torch_pads = _onnx_padding_to_torch([int(v) for v in pads.tolist()])
+            torch_pads = _torch_padding_to_mode_format(torch_pads, self.mode)
+            value = float(constant_value) if torch.is_tensor(constant_value) else constant_value
+            return F.pad(x, mode=self.mode, pad=torch_pads, value=value)
+
+    from onnx2torch.node_converters.pad import _onnx_to_torch_mode
+    for version in (11, 13, 18):
+        desc = registry.OperationDescription(domain="", operation_type="Pad", version=version)
+
+        def make_pad():
+            def converter(node, graph):
+                mode = _onnx_to_torch_mode(node.attributes.get("mode", "constant"))
+                return OperationConverterResult(
+                    torch_module=DynamicPad(mode),
+                    onnx_mapping=OnnxMapping(inputs=tuple(node.input_values),
+                                             outputs=node.output_values))
+            return converter
+
+        registry._CONVERTER_REGISTRY[desc] = make_pad()
+
+    class PairwiseMinMax(nn.Module):
+        def __init__(self, op):
+            super().__init__()
+            self.op = op
+
+        def forward(self, *tensors):
+            out = tensors[0]
+            for tensor in tensors[1:]:
+                out = torch.maximum(out, tensor) if self.op == "Max" else torch.minimum(out, tensor)
+            return out
+
+    for op in ("Max", "Min"):
+        for version in (8, 12, 13):
+            desc = registry.OperationDescription(domain="", operation_type=op, version=version)
+
+            def make_minmax(op=op):
+                def converter(node, graph):
+                    return OperationConverterResult(
+                        torch_module=PairwiseMinMax(op),
+                        onnx_mapping=OnnxMapping(inputs=tuple(node.input_values),
+                                                 outputs=node.output_values))
+                return converter
+
+            registry._CONVERTER_REGISTRY[desc] = make_minmax()
+
+    class ConstantOfShapeOnes(nn.Module):
+        def __init__(self, value=None):
+            super().__init__()
+            if value is None:
+                value = torch.tensor(0.0)
+            self.register_buffer("value", value)
+
+        def forward(self, shape):
+            size = tuple(int(v) for v in shape.tolist())
+            return torch.ones(size, dtype=self.value.dtype) * self.value
+
+    desc = registry.OperationDescription(domain="", operation_type="ConstantOfShape", version=9)
+
+    def constant_of_shape(node, graph):
+        value = node.attributes["value"].to_torch() if "value" in node.attributes else None
+        return OperationConverterResult(
+            torch_module=ConstantOfShapeOnes(value),
+            onnx_mapping=OnnxMapping(inputs=tuple(node.input_values),
+                                     outputs=node.output_values))
+
+    registry._CONVERTER_REGISTRY[desc] = constant_of_shape
+
+    from onnx2torch.node_converters.reduce import OnnxReduceSumStaticAxes
+
+    def reduce_sum_forward(self, input_tensor):
+        axes = self._axes
+        if axes is None or len(axes) == 0:
+            if not self._keepdims:
+                return torch.sum(input_tensor)
+            axes = list(range(input_tensor.dim()))
+        return torch.sum(input_tensor, dim=tuple(axes), keepdim=bool(self._keepdims))
+
+    OnnxReduceSumStaticAxes.forward = reduce_sum_forward
+
+
 def convert_to_coreml(onnx_path: Path, name: str,
                       inputs: list[tuple[str, tuple[int, ...]]],
                       outputs: list[str],
@@ -203,6 +703,7 @@ def convert_to_coreml(onnx_path: Path, name: str,
     from onnx2torch import convert as onnx_to_torch
 
     print(f"  converting {name}: ONNX -> PyTorch")
+    install_onnx2torch_patches()
     torch_model = onnx_to_torch(str(onnx_path))
     torch_model.eval()
     dummy = tuple(torch.randn(*shape) for _, shape in inputs)
@@ -308,6 +809,35 @@ def validate_coreml(mlmodel_path: Path, name: str) -> None:
               f"min {output.min():.3f} max {output.max():.3f}")
         if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
             raise SystemExit("inswapper_128 validation failed: bad output")
+    elif name == "hyperswap_1b_256":
+        source = np.zeros((1, 512), dtype=np.float32)
+        source[0, 0] = 1.0
+        out = model.predict({
+            "source": source,
+            "target": np.zeros((1, 3, 256, 256), dtype=np.float32),
+        })
+        output = np.asarray(out["output"])
+        mask = np.asarray(out["mask"])
+        print(f"    hyperswap output shape {output.shape} "
+              f"min {output.min():.3f} max {output.max():.3f}; "
+              f"mask shape {mask.shape} min {mask.min():.3f} max {mask.max():.3f}")
+        if (output.shape != (1, 3, 256, 256) or mask.shape != (1, 1, 256, 256)
+                or not np.isfinite(output).all() or not np.isfinite(mask).all()):
+            raise SystemExit("hyperswap_1b_256 validation failed: bad output/mask")
+    elif name == "xseg_3":
+        out = model.predict({"input": np.zeros((1, 256, 256, 3), dtype=np.float32)})
+        output = np.asarray(out["output"])
+        print(f"    xseg output shape {output.shape} "
+              f"min {output.min():.3f} max {output.max():.3f}")
+        if output.shape != (1, 256, 256, 1) or not np.isfinite(output).all():
+            raise SystemExit("xseg_3 validation failed: bad output")
+    elif name == "gpen_bfr_256":
+        out = model.predict({"input": np.zeros((1, 3, 256, 256), dtype=np.float32)})
+        output = np.asarray(out["output"])
+        print(f"    gpen output shape {output.shape} "
+              f"min {output.min():.3f} max {output.max():.3f}")
+        if output.shape != (1, 3, 256, 256) or not np.isfinite(output).all():
+            raise SystemExit("gpen_bfr_256 validation failed: bad output")
 
 
 def compile_and_install(mlmodel_path: Path, name: str) -> Path:
@@ -346,6 +876,8 @@ def main() -> int:
     print("Downloading models…")
     buffalo_zip = download(BUFFALO_L_URL, DOWNLOADS / "buffalo_l.zip")
     inswapper_onnx = download_inswapper()
+    extra_onnx = {filename: download_first(urls, DOWNLOADS / filename)
+                  for filename, urls in EXTRA_MODELS.items()}
 
     buffalo_dir = DOWNLOADS / "buffalo_l"
     if not buffalo_dir.exists():
@@ -366,6 +898,12 @@ def main() -> int:
          [("input", (1, 3, 112, 112))], ["embedding"], "float16"),
         ("inswapper_128", prepare_inswapper(inswapper_onnx),
          [("target", (1, 3, 128, 128)), ("source", (1, 512))], ["output"], "float16"),
+        ("hyperswap_1b_256", prepare_hyperswap(extra_onnx["hyperswap_1b_256.onnx"]),
+         [("source", (1, 512)), ("target", (1, 3, 256, 256))], ["output", "mask"], "float16"),
+        ("xseg_3", prepare_xseg(extra_onnx["xseg_3.onnx"]),
+         [("input", (1, 256, 256, 3))], ["output"], "float16"),
+        ("gpen_bfr_256", prepare_gpen(extra_onnx["gpen_bfr_256.onnx"]),
+         [("input", (1, 3, 256, 256))], ["output"], "float16"),
     ]
 
     lock_lines = []

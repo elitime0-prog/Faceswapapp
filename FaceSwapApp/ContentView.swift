@@ -46,7 +46,7 @@ struct ContentView: View {
         NavigationStack {
           ScrollView {
             VStack(spacing: 20) {
-                Text("Build 16")
+                Text("Build 17")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -61,7 +61,7 @@ struct ContentView: View {
                 }
 
                 if viewModel.isAlignOnlyMode {
-                    Text("Align-only mode: inswapper_128.mlmodelc is not in the app bundle, so the aligned source face will be pasted instead of swapped.")
+                    Text("Align-only mode: no swap model is in the app bundle, so the aligned source face will be pasted instead of swapped.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
