@@ -46,7 +46,7 @@ struct ContentView: View {
         NavigationStack {
           ScrollView {
             VStack(spacing: 20) {
-                Text("Build 14")
+                Text("Build 15")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -115,7 +115,7 @@ struct ContentView: View {
                 Button {
                     viewModel.run()
                 } label: {
-                    Label("Run face swap", systemImage: "wand.and.stars")
+                    Label(viewModel.runButtonTitle, systemImage: "wand.and.stars")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -168,6 +168,7 @@ struct ContentView: View {
                             viewModel.sourceImage = image
                         }
                         viewModel.errorMessage = nil
+                        viewModel.discardResumableJob()
                         viewModel.checkSourceFace()
                     }
                 }
@@ -180,6 +181,7 @@ struct ContentView: View {
                 Task {
                     do {
                         if let movie = try await item.loadTransferable(type: Movie.self) {
+                            viewModel.discardResumableJob()
                             viewModel.videoURL = movie.url
                             viewModel.errorMessage = nil
                             viewModel.statusMessage = "Video loaded: \(movie.url.lastPathComponent). Pick a source face, then tap Run face swap."
@@ -228,6 +230,7 @@ struct ContentView: View {
                         viewModel.isImporting = false
                         switch result {
                         case .success(let destination):
+                            viewModel.discardResumableJob()
                             viewModel.videoURL = destination
                             viewModel.errorMessage = nil
                             viewModel.statusMessage = "Video loaded: \(destination.lastPathComponent). Pick a source face, then tap Run face swap."

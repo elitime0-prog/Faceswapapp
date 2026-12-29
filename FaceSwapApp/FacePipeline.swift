@@ -169,10 +169,19 @@ final class FacePipeline {
 
     // MARK: - Public entry point
 
+    /// Process in 3-second checkpointed segments inside `jobDirectory`
+    /// (when given): each finished segment is saved and reported via
+    /// `segmentComplete`, so if Eli leaves the app and iOS kills it,
+    /// the next launch resumes from the last segment instead of
+    /// losing the whole run.
     func processVideo(source: UIImage,
                       videoURL: URL,
+                      jobDirectory: URL? = nil,
+                      resumeFromSegment: Int = 0,
+                      initialSwappedFrames: Int = 0,
                       progress: @escaping (Double) -> Void,
-                      status: @escaping (String) -> Void = { _ in }) async throws -> URL {
+                      status: @escaping (String) -> Void = { _ in },
+                      segmentComplete: @escaping (Int, Int) -> Void = { _, _ in }) async throws -> URL {
         guard let sourceBuffer = Self.pixelBuffer(from: source) else {
             throw PipelineError.noFaceInSource("could not read the photo pixels")
         }
@@ -232,7 +241,7 @@ final class FacePipeline {
         // ~350 MB of models — exactly how an app gets killed at 1%.
         // 1280 on the long side keeps faces plenty large for a 128px
         // swap while cutting frame memory by up to 9x.
-        let maxDimension: CGFloat = 1280
+        let maxDimension: CGFloat = 1600
         let downscale = min(1, maxDimension / max(displayRect.width, displayRect.height))
         var width = Int((displayRect.width * downscale).rounded())
         var height = Int((displayRect.height * downscale).rounded())
@@ -255,141 +264,187 @@ final class FacePipeline {
             || Int(naturalSize.width) != width
             || Int(naturalSize.height) != height
 
-        let reader = try AVAssetReader(asset: asset)
-        let readerOutput = AVAssetReaderTrackOutput(
-            track: videoTrack,
-            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        )
-        readerOutput.alwaysCopiesSampleData = false
-        guard reader.canAdd(readerOutput) else {
-            throw PipelineError.invalidVideo("cannot read video track")
+        let segmentSeconds = 3.0
+        let segmentCount = max(1, Int(ceil(durationSeconds / segmentSeconds)))
+        let workDirectory = jobDirectory ?? FileManager.default.temporaryDirectory
+        try? FileManager.default.createDirectory(at: workDirectory,
+                                                 withIntermediateDirectories: true)
+        func segmentURL(_ segment: Int) -> URL {
+            workDirectory.appendingPathComponent(String(format: "segment-%03d.mp4", segment))
         }
-        reader.add(readerOutput)
 
-        let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("faceswap-\(UUID().uuidString).mp4")
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: min(16_000_000, max(2_000_000, width * height * 6)),
-                AVVideoExpectedSourceFrameRateKey: Int(fps.rounded()),
-                AVVideoMaxKeyFrameIntervalKey: Int(fps.rounded()),
-            ],
-        ])
-        writerInput.expectsMediaDataInRealTime = false
-        // Frames are already in display orientation (see above).
-        writerInput.transform = .identity
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: writerInput,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-            ]
-        )
-        guard writer.canAdd(writerInput) else {
-            throw PipelineError.processingFailed("cannot create video writer")
-        }
-        writer.add(writerInput)
-
-        guard reader.startReading() else {
-            throw PipelineError.processingFailed(reader.error?.localizedDescription ?? "reader failed to start")
-        }
-        guard writer.startWriting() else {
-            throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer failed to start")
-        }
-        writer.startSession(atSourceTime: .zero)
-
-        var frameIndex = 0
-        var swappedFrames = 0
+        var swappedFrames = initialSwappedFrames
+        var frameIndex = Int(Double(resumeFromSegment) * segmentSeconds * fps)
         var lastTargetFace: FaceDetection? = nil
         var framesSinceFace = 0
-        var firstPresentationTime: CMTime? = nil
-        while true {
-            // One autorelease pool per frame. Vision, CoreML and
-            // AVFoundation hand back autoreleased objects; in a detached
-            // task with no pool draining, they pile up for the whole
-            // video until the system kills the app — build 12 closed
-            // at 1% doing exactly this.
-            let iteration: (finished: Bool, didSwap: Bool)? = try autoreleasepool {
-                guard let sample = readerOutput.copyNextSampleBuffer() else {
-                    return (finished: true, didSwap: false)
-                }
-                guard let rawFrame = CMSampleBufferGetImageBuffer(sample) else {
-                    return (finished: false, didSwap: false)
-                }
-                let frame = needsOrientationWarp
-                    ? Self.warp(source: rawFrame, affine: orientationTransform,
-                                width: width, height: height)
-                    : rawFrame
-                let rawPresentationTime = CMSampleBufferGetPresentationTimeStamp(sample)
-                if firstPresentationTime == nil { firstPresentationTime = rawPresentationTime }
-                let presentationTime = CMTimeSubtract(rawPresentationTime,
-                                                      firstPresentationTime ?? .zero)
-                // Detect every frame. Build 13 detected every third
-                // frame to save memory and the face visibly lagged and
-                // jumped; the autorelease pool and size cap already
-                // fixed the memory problem, so tracking wins now.
-                let shouldDetect = true
-                let exhaustive = frameIndex == 0 || frameIndex % 30 == 0
-                let (processed, didSwap) = try processFrame(
-                    frame,
-                    sourceAligned128: sourceAligned128,
-                    sourceEmbedding: sourceEmbedding,
-                    shouldDetect: shouldDetect,
-                    exhaustive: exhaustive,
-                    lastFace: framesSinceFace < 15 ? lastTargetFace : nil)
-                if shouldDetect {
+
+        for segment in resumeFromSegment..<segmentCount {
+            let segmentStart = Double(segment) * segmentSeconds
+            let reader = try AVAssetReader(asset: asset)
+            reader.timeRange = CMTimeRange(
+                start: CMTime(seconds: segmentStart, preferredTimescale: 600),
+                duration: CMTime(seconds: segmentSeconds, preferredTimescale: 600))
+            let readerOutput = AVAssetReaderTrackOutput(
+                track: videoTrack,
+                outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            )
+            readerOutput.alwaysCopiesSampleData = false
+            guard reader.canAdd(readerOutput) else {
+                throw PipelineError.invalidVideo("cannot read video track")
+            }
+            reader.add(readerOutput)
+
+            let outputURL = segmentURL(segment)
+            try? FileManager.default.removeItem(at: outputURL)
+            let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+            let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: min(16_000_000, max(2_000_000, width * height * 6)),
+                    AVVideoExpectedSourceFrameRateKey: Int(fps.rounded()),
+                    AVVideoMaxKeyFrameIntervalKey: Int(fps.rounded()),
+                ],
+            ])
+            writerInput.expectsMediaDataInRealTime = false
+            writerInput.transform = .identity
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: writerInput,
+                sourcePixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey as String: width,
+                    kCVPixelBufferHeightKey as String: height,
+                ]
+            )
+            guard writer.canAdd(writerInput) else {
+                throw PipelineError.processingFailed("cannot create video writer")
+            }
+            writer.add(writerInput)
+            guard reader.startReading() else {
+                throw PipelineError.processingFailed(reader.error?.localizedDescription ?? "reader failed to start")
+            }
+            guard writer.startWriting() else {
+                throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer failed to start")
+            }
+            writer.startSession(atSourceTime: .zero)
+
+            var firstPresentationTime: CMTime? = nil
+            while true {
+                // One autorelease pool per frame (see build 13).
+                let iteration: (finished: Bool, didSwap: Bool)? = try autoreleasepool {
+                    guard let sample = readerOutput.copyNextSampleBuffer() else {
+                        return (finished: true, didSwap: false)
+                    }
+                    guard let rawFrame = CMSampleBufferGetImageBuffer(sample) else {
+                        return (finished: false, didSwap: false)
+                    }
+                    let frame = needsOrientationWarp
+                        ? Self.warp(source: rawFrame, affine: orientationTransform,
+                                    width: width, height: height)
+                        : rawFrame
+                    let rawPresentationTime = CMSampleBufferGetPresentationTimeStamp(sample)
+                    if firstPresentationTime == nil { firstPresentationTime = rawPresentationTime }
+                    let presentationTime = CMTimeSubtract(rawPresentationTime,
+                                                          firstPresentationTime ?? .zero)
+                    let exhaustive = frameIndex == 0 || frameIndex % 30 == 0
+                    let (processed, didSwap) = try processFrame(
+                        frame,
+                        sourceAligned128: sourceAligned128,
+                        sourceEmbedding: sourceEmbedding,
+                        shouldDetect: true,
+                        exhaustive: exhaustive,
+                        lastFace: framesSinceFace < 15 ? lastTargetFace : nil)
                     if let detected = lastDetectedFace {
                         lastTargetFace = detected
                         framesSinceFace = 0
                     } else {
                         framesSinceFace += 1
                     }
-                }
-                while !writerInput.isReadyForMoreMediaData {
-                    if writer.status == .failed {
-                        throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer failed")
+                    while !writerInput.isReadyForMoreMediaData {
+                        if writer.status == .failed {
+                            throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer failed")
+                        }
+                        Thread.sleep(forTimeInterval: 0.005)
                     }
-                    Thread.sleep(forTimeInterval: 0.005)
+                    if !adaptor.append(processed, withPresentationTime: presentationTime) {
+                        throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "failed to append frame")
+                    }
+                    return (finished: false, didSwap: didSwap)
                 }
-                if !adaptor.append(processed, withPresentationTime: presentationTime) {
-                    throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "failed to append frame")
+                guard let iteration, !iteration.finished else { break }
+                if iteration.didSwap {
+                    swappedFrames += 1
+                    if swappedFrames == 1 {
+                        status("Target face found. Swapping faces…")
+                    }
                 }
-                return (finished: false, didSwap: didSwap)
+                frameIndex += 1
+                progress(min(1, Double(frameIndex) / Double(totalFrames)))
             }
-            guard let iteration, !iteration.finished else { break }
-            if iteration.didSwap {
-                swappedFrames += 1
-                if swappedFrames == 1 {
-                    status("Target face found. Swapping faces…")
-                }
+            if reader.status == .failed {
+                throw PipelineError.processingFailed(reader.error?.localizedDescription ?? "reader failed")
             }
-            frameIndex += 1
-            progress(min(1, Double(frameIndex) / Double(totalFrames)))
-        }
-        if reader.status == .failed {
-            throw PipelineError.processingFailed(reader.error?.localizedDescription ?? "reader failed")
+            writerInput.markAsFinished()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                writer.finishWriting { continuation.resume() }
+            }
+            guard writer.status == .completed else {
+                throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer did not complete")
+            }
+            segmentComplete(segment + 1, swappedFrames)
+            if segmentCount > 1 {
+                status("Checkpoint saved (part \(segment + 1) of \(segmentCount)). You can leave the app — it will resume from here.")
+            }
         }
 
-        writerInput.markAsFinished()
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            writer.finishWriting { continuation.resume() }
-        }
-        guard writer.status == .completed else {
-            throw PipelineError.processingFailed(writer.error?.localizedDescription ?? "writer did not complete")
-        }
         guard swappedFrames > 0 else {
             throw PipelineError.processingFailed(
                 "no face was found in the target video, so nothing was swapped. Try a clip where a face is clearly visible.")
         }
-        status("Swapped \(swappedFrames) of \(frameIndex) frames. Finishing the video…")
-        let finalURL = await Self.muxAudio(videoURL: outputURL, originalAsset: asset)
+        status("Swapped \(swappedFrames) frames. Finishing the video…")
+        let segmentURLs = (0..<segmentCount).map(segmentURL)
+        let joinedURL = try await Self.joinSegments(segmentURLs, in: workDirectory)
+        let finalURL = await Self.muxAudio(videoURL: joinedURL, originalAsset: asset)
         progress(1)
         return finalURL
+    }
+
+    /// Concatenate checkpoint segments into one video (passthrough).
+    private static func joinSegments(_ segmentURLs: [URL], in directory: URL) async throws -> URL {
+        if segmentURLs.count == 1 { return segmentURLs[0] }
+        let composition = AVMutableComposition()
+        guard let compositionVideo = composition.addMutableTrack(
+                withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw PipelineError.processingFailed("could not join video parts")
+        }
+        var insertTime = CMTime.zero
+        for url in segmentURLs {
+            let segmentAsset = AVURLAsset(url: url)
+            let tracks = try await segmentAsset.load(.tracks)
+            guard let track = tracks.first(where: { $0.mediaType == .video }) else { continue }
+            let segmentDuration = try await segmentAsset.load(.duration)
+            guard segmentDuration.seconds > 0 else { continue }
+            try compositionVideo.insertTimeRange(
+                CMTimeRange(start: .zero, duration: segmentDuration),
+                of: track, at: insertTime)
+            insertTime = CMTimeAdd(insertTime, segmentDuration)
+        }
+        let joinedURL = directory.appendingPathComponent("joined.mp4")
+        try? FileManager.default.removeItem(at: joinedURL)
+        guard let export = AVAssetExportSession(
+            asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw PipelineError.processingFailed("could not join video parts")
+        }
+        export.outputURL = joinedURL
+        export.outputFileType = .mp4
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            export.exportAsynchronously { continuation.resume() }
+        }
+        guard export.status == .completed else {
+            throw PipelineError.processingFailed("could not join video parts")
+        }
+        return joinedURL
     }
 
     /// Most recent target-frame detection, for temporal fallback.
@@ -511,11 +566,15 @@ final class FacePipeline {
         guard let face = detected ?? lastFace else {
             return (frame, false) // 0 faces: copy frame unchanged
         }
-        let transform = Self.alignmentTransform(keypoints: face.keypoints, size: 128)
+        // Pixel boost for larger faces: swap at 256 (four polyphase
+        // 128 passes) instead of upscaling a blurry 128 face. Small
+        // faces keep the faster 128 path.
+        let swapSize = face.bbox.width > 170 ? 256 : 128
+        let transform = Self.alignmentTransform(keypoints: face.keypoints, size: swapSize)
         let swapped: CVPixelBuffer
         if let sourceEmbedding {
-            let alignedTarget = align(frame: frame, keypoints: face.keypoints, size: 128)
-            swapped = try swap(aligned: alignedTarget, sourceEmbedding: sourceEmbedding)
+            let alignedTarget = align(frame: frame, keypoints: face.keypoints, size: swapSize)
+            swapped = try swap(aligned: alignedTarget, sourceEmbedding: sourceEmbedding, size: swapSize)
         } else {
             swapped = sourceAligned128 // align-only fallback
         }
@@ -942,7 +1001,37 @@ final class FacePipeline {
 
     // MARK: - inswapper_128
 
-    func swap(aligned: CVPixelBuffer, sourceEmbedding: [Float]) throws -> CVPixelBuffer {
+    func swap(aligned: CVPixelBuffer, sourceEmbedding: [Float], size: Int = 128) throws -> CVPixelBuffer {
+        if size == 256 {
+            // Pixel boost: split the 256 aligned face into four
+            // polyphase 128 sub-images (even/odd rows and columns),
+            // swap each, and interleave back to 256. Each pass sees
+            // the whole face, so identity/alignment hold, but the
+            // result carries twice the detail of a 128 swap.
+            var phases: [[Float]] = []
+            for dy in 0..<2 {
+                for dx in 0..<2 {
+                    let phase = Self.implode(aligned, dx: dx, dy: dy)
+                    phases.append(try swapOnce(aligned: phase, sourceEmbedding: sourceEmbedding))
+                }
+            }
+            var values = [Float](repeating: 0, count: 3 * 256 * 256)
+            for channel in 0..<3 {
+                for y in 0..<128 {
+                    for x in 0..<128 {
+                        for dy in 0..<2 {
+                            for dx in 0..<2 {
+                                let phase = phases[dy * 2 + dx]
+                                values[channel * 256 * 256 + (y * 2 + dy) * 256 + (x * 2 + dx)] =
+                                    phase[channel * 128 * 128 + y * 128 + x]
+                            }
+                        }
+                    }
+                }
+            }
+            let enhanced = Self.enhance(swapped: values, alignedTarget: aligned, size: 256)
+            return Self.pixelBuffer(fromPlanarRGB: enhanced, size: 256)
+        }
         // Flip TTA: swap the aligned face and its mirror, flip the
         // mirror result back, average. Cancels one-sided artifacts
         // (the "adds features" look) and steadies identity.
@@ -1059,6 +1148,54 @@ final class FacePipeline {
             let detail = (target[index] - blurredTarget[index]) * 0.55
             result[index] = min(1, max(0, result[index] + unsharp + detail))
         }
+
+        // Mouth occlusion: when the mouth is open or food/a hand is in
+        // front of it, the swapped face must not phase through. Dark
+        // interior pixels inside the mouth ellipse (open mouth, food,
+        // utensils) keep the original target pixels; the lips around
+        // them still swap. Skin luminance is estimated from the
+        // central face mask.
+        var skinLuminance: Float = 0
+        var skinCount: Float = 0
+        for y in 0..<size {
+            for x in 0..<size where maskWeight(x: x, y: y) > 0 {
+                let index = y * size + x
+                skinLuminance += 0.299 * target[index]
+                    + 0.587 * target[plane + index]
+                    + 0.114 * target[2 * plane + index]
+                skinCount += 1
+            }
+        }
+        if skinCount > 0 {
+            skinLuminance /= skinCount
+            let mouthCenterX = Float(size) * 0.5
+            let mouthCenterY = Float(size) * 0.82
+            let mouthRadiusX = Float(size) * 0.17
+            let mouthRadiusY = Float(size) * 0.11
+            for y in 0..<size {
+                for x in 0..<size {
+                    let nx = (Float(x) - mouthCenterX) / mouthRadiusX
+                    let ny = (Float(y) - mouthCenterY) / mouthRadiusY
+                    let r2 = nx * nx + ny * ny
+                    guard r2 < 1 else { continue }
+                    let index = y * size + x
+                    let luminance = 0.299 * target[index]
+                        + 0.587 * target[plane + index]
+                        + 0.114 * target[2 * plane + index]
+                    // Dark interior or strongly saturated occluder.
+                    let maxChannel = max(target[index], target[plane + index], target[2 * plane + index])
+                    let minChannel = min(target[index], target[plane + index], target[2 * plane + index])
+                    let saturated = maxChannel - minChannel > 0.35
+                    guard luminance < skinLuminance * 0.55 || saturated else { continue }
+                    let weight = min(1, max(0, (1 - sqrt(r2)) / 0.35)) * 0.88
+                    for channel in 0..<3 {
+                        let channelIndex = channel * plane + index
+                        result[channelIndex] = result[channelIndex] * (1 - weight)
+                            + target[channelIndex] * weight
+                    }
+                }
+            }
+        }
         return result
     }
 
@@ -1119,6 +1256,35 @@ final class FacePipeline {
             }
         }
         return values
+    }
+
+    /// One polyphase sub-image of a 256 buffer: pixels (2x+dx, 2y+dy)
+    /// as a 128 buffer, for pixel-boost swapping.
+    private static func implode(_ source: CVPixelBuffer, dx: Int, dy: Int) -> CVPixelBuffer {
+        let result = makePixelBuffer(width: 128, height: 128)
+        CVPixelBufferLockBaseAddress(source, .readOnly)
+        CVPixelBufferLockBaseAddress(result, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(result, [])
+            CVPixelBufferUnlockBaseAddress(source, .readOnly)
+        }
+        guard let src = CVPixelBufferGetBaseAddress(source),
+              let dst = CVPixelBufferGetBaseAddress(result) else { return result }
+        let srcStride = CVPixelBufferGetBytesPerRow(source)
+        let dstStride = CVPixelBufferGetBytesPerRow(result)
+        for y in 0..<128 {
+            let srcRow = src.advanced(by: (y * 2 + dy) * srcStride).assumingMemoryBound(to: UInt8.self)
+            let dstRow = dst.advanced(by: y * dstStride).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<128 {
+                let srcOffset = (x * 2 + dx) * 4
+                let dstOffset = x * 4
+                dstRow[dstOffset] = srcRow[srcOffset]
+                dstRow[dstOffset + 1] = srcRow[srcOffset + 1]
+                dstRow[dstOffset + 2] = srcRow[srcOffset + 2]
+                dstRow[dstOffset + 3] = srcRow[srcOffset + 3]
+            }
+        }
+        return result
     }
 
     /// Horizontally flipped copy of a BGRA buffer.
