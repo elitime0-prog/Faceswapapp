@@ -3,7 +3,8 @@
 One-time model conversion, run on a Mac (see README.md).
 
 Downloads insightface buffalo_l (SCRFD det_10g + ArcFace w600k_r50),
-inswapper_128.onnx, HyperSwap 1b_256, XSeg 3 and GPEN-BFR-256, rewrites
+HyperSwap 1b_256, XSeg 3 and GPEN-BFR-256 (inswapper_128 dropped
+in build 19 after HyperSwap quality was confirmed on device), rewrites
 each ONNX graph so its tensor names match what
 the Swift code expects, converts to CoreML (mlprogram, float16) with
 coremltools 7.x, compiles to .mlmodelc with `xcrun coremlc`, copies the
@@ -33,7 +34,7 @@ Tensor contract with FacePipeline.swift:
                   front of the face veto the swap there.
   gpen_bfr_256:   input "input" [1, 3, 256, 256] RGB in [-1, 1],
                   output "output" [1, 3, 256, 256] in [-1, 1].
-                  Face enhancer, blended ~50% in Swift.
+                  Face enhancer, blended 55-75% in Swift (motion-adaptive).
 
 Note: coremltools 7.x no longer ships an ONNX frontend, so conversion goes
 ONNX -> PyTorch (onnx2torch) -> CoreML (coremltools). If a future
@@ -797,18 +798,6 @@ def validate_coreml(mlmodel_path: Path, name: str) -> None:
         print(f"    ArcFace embedding dim {embedding.size} norm {norm:.3f}")
         if embedding.size != 512 or not np.isfinite(embedding).all() or norm == 0:
             raise SystemExit("ArcFace validation failed: bad embedding")
-    elif name == "inswapper_128":
-        source = np.zeros((1, 512), dtype=np.float32)
-        source[0, 0] = 1.0
-        out = model.predict({
-            "target": np.zeros((1, 3, 128, 128), dtype=np.float32),
-            "source": source,
-        })
-        output = np.asarray(out["output"])
-        print(f"    inswapper output shape {output.shape} "
-              f"min {output.min():.3f} max {output.max():.3f}")
-        if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
-            raise SystemExit("inswapper_128 validation failed: bad output")
     elif name == "hyperswap_1b_256":
         source = np.zeros((1, 512), dtype=np.float32)
         source[0, 0] = 1.0
@@ -875,7 +864,6 @@ def main() -> int:
 
     print("Downloading models…")
     buffalo_zip = download(BUFFALO_L_URL, DOWNLOADS / "buffalo_l.zip")
-    inswapper_onnx = download_inswapper()
     extra_onnx = {filename: download_first(urls, DOWNLOADS / filename)
                   for filename, urls in EXTRA_MODELS.items()}
 
@@ -896,8 +884,6 @@ def main() -> int:
          [("input", (1, 3, 640, 640))], ["score", "bbox", "kps"], "float32"),
         ("ArcFace", prepare_arcface(rec),
          [("input", (1, 3, 112, 112))], ["embedding"], "float16"),
-        ("inswapper_128", prepare_inswapper(inswapper_onnx),
-         [("target", (1, 3, 128, 128)), ("source", (1, 512))], ["output"], "float16"),
         ("hyperswap_1b_256", prepare_hyperswap(extra_onnx["hyperswap_1b_256.onnx"]),
          [("source", (1, 512)), ("target", (1, 3, 256, 256))], ["output", "mask"], "float16"),
         ("xseg_3", prepare_xseg(extra_onnx["xseg_3.onnx"]),

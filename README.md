@@ -5,22 +5,25 @@ OpenCV + insightface face-swap pipeline to 100% on-device CoreML.
 No Python at runtime, no backend, no network calls, no third-party
 Swift packages. XcodeGen is used only to generate the Xcode project.
 
-Pipeline per frame (build 17): decode with AVAssetReader → detect face
+Pipeline per frame (build 19): decode with AVAssetReader → detect face
 bbox + 5 keypoints with Apple Vision (SCRFD backup), One-Euro landmark
 smoothing → align to 256×256 with the arcface_128 template → XSeg
 occlusion mask on the original crop → swap with HyperSwap 1b at native
-256 using the source face's ArcFace embedding → GPEN-BFR-256 enhance
-(~50% blend, larger faces) → color/detail/mouth-occlusion pass → paste
-back with alpha = min(feathered ellipse, XSeg mask) → re-encode with
-AVAssetWriter (H.264). Processing is checkpointed in 3-second segments
-with Resume after the app is killed. If HyperSwap is missing or fails
-at runtime, the pipeline falls back to inswapper_128 pixel-boost.
+256 using the source identity extrapolated away from the target
+identity (clearer new face) → GPEN-BFR-256 enhance (55-75% blend,
+motion-adaptive deblur, larger faces) → color/detail/mouth-occlusion
+pass → paste back with alpha = min(feathered ellipse, XSeg mask) →
+re-encode with AVAssetWriter (H.264, high bitrate). Processing is
+checkpointed in 3-second segments with Resume after the app is
+killed. Build 19 dropped the inswapper_128 fallback model (~264MB)
+after HyperSwap quality was confirmed on device; a HyperSwap failure
+now surfaces as a visible error instead of silent worse output.
 
 Edge cases: 0 faces in a frame → frame copied unchanged; more than
 1 face → only the largest is swapped; no face in the source image →
-red error banner. If `inswapper_128.mlmodelc` is missing from the app
-bundle, the app runs in align-only mode (the aligned source face is
-pasted onto the target) so it still builds and runs.
+red error banner. If `hyperswap_1b_256.mlmodelc` is missing from the
+app bundle, the app runs in align-only mode (the aligned source face
+is pasted onto the target) so it still builds and runs.
 
 ## Models
 

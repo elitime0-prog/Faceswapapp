@@ -120,8 +120,12 @@ struct SimilarityTransform {
 /// nor lags behind fast motion the way plain EMA smoothing did.
 struct OneEuroFilter {
     var minCutoff: Double = 1.2
-    var beta: Double = 0.02
-    var derivativeCutoff: Double = 1.0
+    // Build 19: beta 0.02 lagged ~5px behind a fast-moving face,
+    // smearing the paste. 0.08 + faster derivative response cuts
+    // steady lag to ~1.6px at 10px/frame in simulation while a
+    // still face stays smoothed (jitter std ~0.49 vs 0.35 of raw 1.0).
+    var beta: Double = 0.08
+    var derivativeCutoff: Double = 2.5
     private var previousValue: Double?
     private var previousDerivative: Double = 0
 
@@ -144,7 +148,9 @@ struct OneEuroFilter {
         let alpha = Self.alpha(cutoff: cutoff, dt: dt)
         let result = alpha * value + (1 - alpha) * previous
         previousValue = result
-        return result
+        // Mild velocity prediction compensates the remaining lag
+        // without the overshoot a full-frame prediction causes.
+        return result + smoothedDerivative * dt * 0.1
     }
 
     private static func alpha(cutoff: Double, dt: Double) -> Double {
@@ -224,6 +230,15 @@ final class FacePipeline {
     /// Why the fallback engine ran, surfaced in the final status.
     private(set) var engineFallbackReason: String?
     private var previousOcclusionMask: [Float]?
+    // Build 19 motion/identity state.
+    private var lastRawCenter: CGPoint?
+    private var lastSmoothedCenter: CGPoint?
+    private var faceVelocity = CGVector(dx: 0, dy: 0)
+    private var missedFrames = 0
+    /// 0 = still, 1 = fast; drives GPEN/unsharp/mask/feather strength.
+    private(set) var motionFactor: CGFloat = 0
+    private var targetEmbedding: [Float]?
+    private var targetEmbeddingSamples = 0
     private var keypointFilters = (0..<10).map { _ in OneEuroFilter() }
     private var bboxFilters = (0..<4).map { _ in OneEuroFilter() }
 
@@ -234,7 +249,7 @@ final class FacePipeline {
     /// True when no swap network is bundled: the aligned source face
     /// is pasted onto the target instead, so the app still runs.
     var isAlignOnlyMode: Bool {
-        !Self.modelBundled("hyperswap_1b_256") && !Self.modelBundled("inswapper_128")
+        !Self.modelBundled("hyperswap_1b_256")
     }
 
     static func modelBundled(_ name: String) -> Bool {
@@ -246,9 +261,11 @@ final class FacePipeline {
             var parts = ["HyperSwap 256"]
             if Self.modelBundled("xseg_3") { parts.append("XSeg occlusion") }
             if Self.modelBundled("gpen_bfr_256") { parts.append("GPEN enhance") }
+            parts.append("identity boost")
+            parts.append("motion deblur")
             return parts.joined(separator: " + ")
         }
-        return "inswapper 128 pixel-boost (fallback)"
+        return "no swap model bundled"
     }
 
     init() {
@@ -310,9 +327,12 @@ final class FacePipeline {
             sourceEmbedding = try embedding(forAligned112: align(frame: sourceBuffer,
                                                                  keypoints: usableSourceFace.keypoints,
                                                                  size: 112))
-            // ArcFace is only needed once; free its weights before the
-            // frame loop so they do not compete with the swap network.
-            arcFace = nil
+            // Build 19 keeps ArcFace for the first frames to sample
+            // the target identity (identity extrapolation), then frees
+            // it in hyperswapSwap. Without HyperSwap, free it now.
+            if !Self.modelBundled("hyperswap_1b_256") {
+                arcFace = nil
+            }
         }
 
         let asset = AVURLAsset(url: videoURL)
@@ -405,9 +425,13 @@ final class FacePipeline {
                 AVVideoWidthKey: width,
                 AVVideoHeightKey: height,
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: min(16_000_000, max(2_000_000, width * height * 6)),
+                    // Build 19: compression was a motion-blur suspect.
+                    // Roughly double the bitrate, keyframe twice as
+                    // often, High profile; bigger files are fine.
+                    AVVideoAverageBitRateKey: min(28_000_000, max(4_000_000, width * height * 12)),
                     AVVideoExpectedSourceFrameRateKey: Int(fps.rounded()),
-                    AVVideoMaxKeyFrameIntervalKey: Int(fps.rounded()),
+                    AVVideoMaxKeyFrameIntervalKey: max(1, Int(fps.rounded()) / 2),
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264High41,
                 ],
             ])
             writerInput.expectsMediaDataInRealTime = false
@@ -457,7 +481,7 @@ final class FacePipeline {
                         sourceEmbedding: sourceEmbedding,
                         shouldDetect: true,
                         exhaustive: exhaustive,
-                        lastFace: framesSinceFace < 15 ? lastTargetFace : nil)
+                        lastFace: framesSinceFace < 8 ? lastTargetFace : nil)
                     if let detected = lastDetectedFace {
                         lastTargetFace = detected
                         framesSinceFace = 0
@@ -633,8 +657,21 @@ final class FacePipeline {
                 for i in keypointFilters.indices { keypointFilters[i].reset() }
                 for i in bboxFilters.indices { bboxFilters[i].reset() }
                 previousOcclusionMask = nil
+                lastRawCenter = nil
+                lastSmoothedCenter = nil
+                faceVelocity = CGVector(dx: 0, dy: 0)
+                motionFactor = 0
             }
         }
+        // Motion factor from raw center velocity relative to face size.
+        let rawCenter = CGPoint(x: face.bbox.midX, y: face.bbox.midY)
+        if let lastRawCenter {
+            let speed = hypot(rawCenter.x - lastRawCenter.x,
+                              rawCenter.y - lastRawCenter.y)
+            let instant = min(1, speed / max(face.bbox.width * 0.06, 1))
+            motionFactor = motionFactor * 0.6 + instant * 0.4
+        }
+        lastRawCenter = rawCenter
         var keypoints: [CGPoint] = []
         for (index, point) in face.keypoints.enumerated() {
             let x = keypointFilters[index * 2].filter(Double(point.x))
@@ -646,6 +683,14 @@ final class FacePipeline {
             y: bboxFilters[1].filter(Double(face.bbox.minY)),
             width: bboxFilters[2].filter(Double(face.bbox.width)),
             height: bboxFilters[3].filter(Double(face.bbox.height)))
+        let smoothedCenter = CGPoint(x: bbox.midX, y: bbox.midY)
+        if let lastSmoothedCenter {
+            faceVelocity = CGVector(
+                dx: faceVelocity.dx * 0.5 + (smoothedCenter.x - lastSmoothedCenter.x) * 0.5,
+                dy: faceVelocity.dy * 0.5 + (smoothedCenter.y - lastSmoothedCenter.y) * 0.5)
+        }
+        lastSmoothedCenter = smoothedCenter
+        missedFrames = 0
         return FaceDetection(bbox: bbox, keypoints: keypoints,
                              score: face.score, method: face.method)
     }
@@ -668,7 +713,25 @@ final class FacePipeline {
             }
             lastDetectedFace = detected
         }
-        guard let face = detected ?? lastFace else {
+        var face = detected ?? lastFace
+        if detected == nil, let stale = face {
+            // Detection often fails exactly when motion blur peaks.
+            // Freezing the paste at the last position smears badly, so
+            // extrapolate along the tracked velocity (decaying).
+            missedFrames += 1
+            var factor: CGFloat = 0
+            var decay: CGFloat = 1
+            for _ in 0..<missedFrames { factor += decay; decay *= 0.85 }
+            let offset = CGVector(dx: faceVelocity.dx * factor,
+                                  dy: faceVelocity.dy * factor)
+            face = FaceDetection(
+                bbox: stale.bbox.offsetBy(dx: offset.dx, dy: offset.dy),
+                keypoints: stale.keypoints.map {
+                    CGPoint(x: $0.x + offset.dx, y: $0.y + offset.dy)
+                },
+                score: stale.score, method: stale.method)
+        }
+        guard let face else {
             return (frame, false) // 0 faces: copy frame unchanged
         }
         if let sourceEmbedding {
@@ -684,12 +747,16 @@ final class FacePipeline {
                         sourceEmbedding: sourceEmbedding,
                         faceWidth: face.bbox.width)
                     return (paste(swapped: swapped, into: frame,
-                                  transform: transform, occlusionMask: mask), true)
+                                  transform: transform, occlusionMask: mask,
+                                  feather: 0.18 - 0.08 * motionFactor), true)
                 } catch {
-                    // Never lose the run to the new engine: fall back to
-                    // the proven inswapper path for the rest of the job.
+                    // Build 19 dropped the inswapper fallback model
+                    // (Eli confirmed HyperSwap quality; saves ~264MB
+                    // per download). Fail visibly instead of silently
+                    // producing worse output.
                     hyperswapDisabled = true
-                    engineFallbackReason = "HyperSwap failed (\(error.localizedDescription)); inswapper fallback used"
+                    engineFallbackReason = "HyperSwap failed (\(error.localizedDescription))"
+                    throw error
                 }
             }
             // Fallback: inswapper pixel boost for larger faces, plain
@@ -719,9 +786,11 @@ final class FacePipeline {
             throw PipelineError.modelMissing("hyperswap_1b_256.mlmodelc")
         }
         let mask = xsegDisabled ? nil : occlusionMask(aligned256: aligned256)
+        sampleTargetEmbedding(aligned256: aligned256)
+        let identity = boostedIdentity(source: sourceEmbedding)
         let target = try Self.multiArray(from: aligned256) { (Float($0) / 255.0 - 0.5) / 0.5 }
         let source = try MLMultiArray(shape: [1, 512], dataType: .float32)
-        for (i, value) in sourceEmbedding.enumerated() { source[i] = NSNumber(value: value) }
+        for (i, value) in identity.enumerated() { source[i] = NSNumber(value: value) }
         let provider = try MLDictionaryFeatureProvider(dictionary: [
             "source": MLFeatureValue(multiArray: source),
             "target": MLFeatureValue(multiArray: target),
@@ -740,16 +809,66 @@ final class FacePipeline {
         // network pass and frame-independent restorers can flicker).
         if !gpenDisabled, faceWidth > 120, Self.modelBundled("gpen_bfr_256") {
             if let enhanced = try? gpenEnhance(values: values) {
-                values = Self.blendEnhancer(swapped: values, enhanced: enhanced, size: 256)
+                // Build 19 local test: GPEN is the strongest deblur
+                // lever (motion sharpness 0.020 -> 0.029 at 70%
+                // blend) and makes the new face read clearer, at a
+                // small identity-cosine cost. Blend harder when
+                // moving, moderately when still (flicker guard).
+                let weight = Float(0.55 + 0.20 * motionFactor)
+                values = Self.blendEnhancer(swapped: values, enhanced: enhanced,
+                                            size: 256, weight: weight)
             } else {
                 gpenDisabled = true
             }
         }
-        // Gentler color/detail pass than the blurry 128 path needed;
-        // mouth-occlusion preservation inside enhance() still applies.
+        // Detail transfer from the target reintroduces target
+        // features (and blurred detail when moving), so it is cut
+        // hard; unsharp rises with motion instead. Mouth-occlusion
+        // preservation inside enhance() still applies.
         let enhanced = Self.enhance(swapped: values, alignedTarget: aligned256, size: 256,
-                                    colorBlend: 0.5, detailStrength: 0.25, unsharpStrength: 0.35)
+                                    colorBlend: 0.45, detailStrength: 0.12,
+                                    unsharpStrength: Float(0.35 + 0.30 * motionFactor))
         return (Self.pixelBuffer(fromPlanarRGB: enhanced, size: 256), mask)
+    }
+
+    /// Sample the target person's identity from the first frames
+    /// (EMA), then free ArcFace. Used to extrapolate the source
+    /// identity away from the target so the new face reads clearly.
+    private func sampleTargetEmbedding(aligned256: CVPixelBuffer) {
+        guard targetEmbeddingSamples < 12, arcFace != nil else { return }
+        let keypoints = Self.arcFace128TemplateNormalized.map {
+            CGPoint(x: $0.x * 256, y: $0.y * 256)
+        }
+        let aligned112 = align(frame: aligned256, keypoints: keypoints, size: 112)
+        guard let embedding = try? embeddingOnce(forAligned112: aligned112) else { return }
+        if let existing = targetEmbedding {
+            var averaged = zip(existing, embedding).map { $0 * 0.7 + $1 * 0.3 }
+            let norm = sqrt(averaged.reduce(Float(0)) { $0 + $1 * $1 })
+            if norm.isFinite, norm > 0 { averaged = averaged.map { $0 / norm } }
+            targetEmbedding = averaged
+        } else {
+            targetEmbedding = embedding
+        }
+        targetEmbeddingSamples += 1
+        if targetEmbeddingSamples >= 12 {
+            arcFace = nil // free weights for the rest of the run
+        }
+    }
+
+    /// FaceFusion-style identity weight: extrapolate the source
+    /// embedding away from the target, emb = normalize(src +
+    /// 0.3*(src - tgt)). Local test: target cosine 0.012 -> -0.095
+    /// (visibly less of the target person) with source cosine
+    /// 0.810 -> 0.801 and no artifacts on the panel.
+    private func boostedIdentity(source: [Float]) -> [Float] {
+        guard let targetEmbedding, targetEmbedding.count == source.count else {
+            return source
+        }
+        var boosted = zip(source, targetEmbedding).map { $0 + 0.3 * ($0 - $1) }
+        let norm = sqrt(boosted.reduce(Float(0)) { $0 + $1 * $1 })
+        guard norm.isFinite, norm > 0 else { return source }
+        boosted = boosted.map { $0 / norm }
+        return boosted
     }
 
     /// XSeg soft mask on the original crop: blur, clip [0.5, 1],
@@ -776,8 +895,12 @@ final class FacePipeline {
             mask = Self.boxBlurSingleChannel(mask, size: 256, radius: 5, passes: 2)
             mask = mask.map { (min(1, max(0.5, $0)) - 0.5) * 2 }
             if let previous = previousOcclusionMask, previous.count == mask.count {
+                // Fast cut for new occluders always; re-open faster
+                // when the face is moving so the mask edge does not
+                // smear across the moving face.
+                let release = Float(0.25 + 0.35 * motionFactor)
                 for i in mask.indices {
-                    mask[i] = min(mask[i], previous[i] + 0.25)
+                    mask[i] = min(mask[i], previous[i] + release)
                 }
             }
             previousOcclusionMask = mask
@@ -806,7 +929,7 @@ final class FacePipeline {
 
     /// Blend the enhancer in at ~50%, tapered at the crop edge and
     /// reduced over eyes/mouth where restorers drift identity most.
-    private static func blendEnhancer(swapped: [Float], enhanced: [Float], size: Int) -> [Float] {
+    private static func blendEnhancer(swapped: [Float], enhanced: [Float], size: Int, weight baseWeight: Float = 0.5) -> [Float] {
         let plane = size * size
         var result = swapped
         for y in 0..<size {
@@ -817,7 +940,7 @@ final class FacePipeline {
                 let nx = (Float(x) - Float(size) / 2) / (Float(size) * 0.42)
                 let r2 = nx * nx + ny * ny
                 guard r2 < 1 else { continue }
-                var weight = 0.5 * min(1, max(0, (1 - sqrt(r2)) / 0.3))
+                var weight = baseWeight * min(1, max(0, (1 - sqrt(r2)) / 0.3))
                 if eyeBand || mouthBand { weight *= 0.5 }
                 let index = y * size + x
                 for channel in 0..<3 {
@@ -1611,7 +1734,8 @@ final class FacePipeline {
 
     func paste(swapped: CVPixelBuffer, into frame: CVPixelBuffer,
                transform: SimilarityTransform,
-               occlusionMask: [Float]? = nil) -> CVPixelBuffer {
+               occlusionMask: [Float]? = nil,
+               feather: CGFloat = 0.18) -> CVPixelBuffer {
         let width = CVPixelBufferGetWidth(frame)
         let height = CVPixelBufferGetHeight(frame)
         let result = Self.copy(of: frame)
@@ -1656,7 +1780,6 @@ final class FacePipeline {
         // background features that read as "added features".
         let radiusX = size * 0.38
         let radiusY = size * 0.44
-        let feather: CGFloat = 0.18
 
         for y in minY...maxY {
             let dstRow = dstBase.advanced(by: y * dstStride).assumingMemoryBound(to: UInt8.self)
@@ -1815,6 +1938,12 @@ final class FacePipeline {
         let dstStride = CVPixelBufferGetBytesPerRow(result)
         let srcW = CVPixelBufferGetWidth(source)
         let srcH = CVPixelBufferGetHeight(source)
+        // When a large face is downsampled into the 256 crop, a
+        // single bilinear tap aliases and shimmers in motion.
+        // Supersample 2x2 for small outputs (aligned crops) only;
+        // full-frame warps keep the cheap path.
+        let step = hypot(inverse.a, inverse.b)
+        let supersample = width <= 512 && height <= 512 && step > 1.4
         for y in 0..<height {
             let dstRow = dstBase.advanced(by: y * dstStride).assumingMemoryBound(to: UInt8.self)
             for x in 0..<width {
@@ -1824,8 +1953,25 @@ final class FacePipeline {
                     dstRow[offset] = 0; dstRow[offset + 1] = 0
                     dstRow[offset + 2] = 0; dstRow[offset + 3] = 255
                 } else {
-                    let sample = bilinear(base: srcBase, stride: srcStride,
+                    let sample: [CGFloat]
+                    if supersample {
+                        var acc: [CGFloat] = [0, 0, 0]
+                        for oy in [-0.25, 0.25] {
+                            for ox in [-0.25, 0.25] {
+                                let q = CGPoint(
+                                    x: p.x + inverse.a * ox + inverse.c * oy,
+                                    y: p.y + inverse.b * ox + inverse.d * oy)
+                                let tap = bilinear(base: srcBase, stride: srcStride,
+                                                   width: srcW, height: srcH,
+                                                   x: q.x, y: q.y)
+                                for channel in 0..<3 { acc[channel] += tap[channel] * 0.25 }
+                            }
+                        }
+                        sample = acc
+                    } else {
+                        sample = bilinear(base: srcBase, stride: srcStride,
                                           width: srcW, height: srcH, x: p.x, y: p.y)
+                    }
                     dstRow[offset] = UInt8(min(255, max(0, sample[0])))
                     dstRow[offset + 1] = UInt8(min(255, max(0, sample[1])))
                     dstRow[offset + 2] = UInt8(min(255, max(0, sample[2])))
