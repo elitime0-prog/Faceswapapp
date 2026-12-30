@@ -3,7 +3,8 @@
 One-time model conversion, run on a Mac (see README.md).
 
 Downloads insightface buffalo_l (SCRFD det_10g + ArcFace w600k_r50),
-HyperSwap 1b_256, XSeg 3 and GPEN-BFR-256 (inswapper_128 dropped
+HyperSwap 1b_256, XSeg 3, GPEN-BFR-256 and HRFFA 68-point
+landmarker (inswapper_128 dropped
 in build 19 after HyperSwap quality was confirmed on device), rewrites
 each ONNX graph so its tensor names match what
 the Swift code expects, converts to CoreML (mlprogram, float16) with
@@ -34,7 +35,14 @@ Tensor contract with FacePipeline.swift:
                   front of the face veto the swap there.
   gpen_bfr_256:   input "input" [1, 3, 256, 256] RGB in [-1, 1],
                   output "output" [1, 3, 256, 256] in [-1, 1].
-                  Face enhancer, blended 55-75% in Swift (motion-adaptive).
+                  Face enhancer, blended 55-70% in Swift (motion-adaptive).
+  hrffa:          input "input" [1, 3, 256, 256] BGR in [-1, 1],
+                  output "landmarks" [1, 68, 2] normalized [0, 1].
+                  68-point landmarker (build 20) run on a bbox-centered
+                  crop (scale = 256 / (max(bbox_w, bbox_h) * 1.7), no
+                  rotation); derived 5 points drive the warp so the
+                  swapped face locks onto a moving head. The graph's
+                  second output ("logits") is dropped in prepare.
 
 Note: coremltools 7.x no longer ships an ONNX frontend, so conversion goes
 ONNX -> PyTorch (onnx2torch) -> CoreML (coremltools). If a future
@@ -43,7 +51,7 @@ the PyTorch path.
 
 Model licensing (personal, non-commercial use only): insightface
 buffalo_l and inswapper_128 are non-commercial research; HyperSwap is
-ResearchRAIL; XSeg is GPL-3.0; GPEN is non-commercial. Do not ship them
+ResearchRAIL; XSeg is GPL-3.0; GPEN is non-commercial; HRFFA is MIT. Do not ship them
 in a commercial app. Implemented from the models' I/O contracts; no
 FaceFusion code is copied (OpenRAIL-AS).
 """
@@ -91,6 +99,10 @@ EXTRA_MODELS = {
     "gpen_bfr_256.onnx": [
         "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_256.onnx",
         "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gpen_bfr_256.onnx",
+    ],
+    "hrffa.onnx": [
+        "https://huggingface.co/facefusion/models-3.9.0/resolve/main/hrffa.onnx",
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx",
     ],
 }
 
@@ -528,6 +540,62 @@ def prepare_gpen(source: Path) -> Path:
     return out
 
 
+def prepare_hrffa(source: Path) -> Path:
+    """HRFFA (build 20): drop the unused "logits" output and clamp
+    Slice ends of INT64_MAX to the shape-inferred dimension.
+    coremltools' slice_by_index does np.arange(end) and OOMs on the
+    unclamped graph; clamping is exactly equivalent (verified locally:
+    prepared-vs-original landmark diff 0.0). Steps initializers are
+    shared with starts and left untouched."""
+    import numpy as np
+    from onnx import numpy_helper
+
+    model = onnx.load(str(source))
+    graph = model.graph
+    outputs = [o for o in graph.output if o.name == "landmarks"]
+    if len(outputs) != 1:
+        raise SystemExit(
+            f"hrffa: expected a 'landmarks' output, got "
+            f"{[o.name for o in graph.output]}")
+    del graph.output[:]
+    graph.output.extend(outputs)
+    inferred = onnx.shape_inference.infer_shapes(model)
+    shapes = {}
+    for value_info in list(inferred.graph.value_info) + list(inferred.graph.input):
+        dims = [d.dim_value for d in value_info.type.tensor_type.shape.dim]
+        if dims and all(d > 0 for d in dims):
+            shapes[value_info.name] = dims
+    inits = {i.name: i for i in graph.initializer}
+    clamped = 0
+    for node in graph.node:
+        if node.op_type != "Slice" or len(node.input) < 3:
+            continue
+        ends_init = inits.get(node.input[2])
+        if ends_init is None:
+            continue
+        ends = numpy_helper.to_array(ends_init).astype(np.int64)
+        if not (np.abs(ends) > 100000).any():
+            continue
+        axes = (numpy_helper.to_array(inits[node.input[3]])
+                if len(node.input) > 3 and node.input[3] in inits
+                else np.arange(len(ends)))
+        src_shape = shapes.get(node.input[0])
+        new_ends = ends.copy()
+        for j, ax in enumerate(axes):
+            dim = src_shape[ax] if src_shape and ax < len(src_shape) else 8192
+            if abs(new_ends[j]) > 100000:
+                new_ends[j] = dim if new_ends[j] > 0 else -dim
+        new_name = node.input[2] + "_clamped"
+        graph.initializer.append(numpy_helper.from_array(new_ends, name=new_name))
+        node.input[2] = new_name
+        clamped += 1
+    print(f"  hrffa: dropped logits output, clamped {clamped} slice ends")
+    set_input_shape(model, "input", [1, 3, 256, 256])
+    out = BUILD / "hrffa.onnx"
+    onnx.save(model, str(out))
+    return out
+
+
 def install_onnx2torch_patches() -> None:
     """onnx2torch 1.5.13 gaps hit by the build 17 graphs, patched in
     place (pinned version in requirements.txt):
@@ -820,6 +888,37 @@ def validate_coreml(mlmodel_path: Path, name: str) -> None:
               f"min {output.min():.3f} max {output.max():.3f}")
         if output.shape != (1, 256, 256, 1) or not np.isfinite(output).all():
             raise SystemExit("xseg_3 validation failed: bad output")
+    elif name == "hrffa":
+        # Real-crop validation: HRFFA-style bbox-centered crop of the
+        # all-face test photo (face scaled to 256/1.7 px, centered,
+        # BGR [-1, 1]); derived 5 points must be plausible and ordered
+        # eyes above nose above mouth. Zero-input shape checks would
+        # not catch a wrong normalization/layout contract.
+        from PIL import Image
+
+        download(TEST_IMAGE_URLS["test-all-face.png"], DOWNLOADS / "test-all-face.png")
+        face = Image.open(DOWNLOADS / "test-all-face.png").convert("RGB")
+        face = face.resize((256, 256)).resize((151, 151))
+        canvas = Image.new("RGB", (256, 256), (0, 0, 0))
+        canvas.paste(face, ((256 - 151) // 2, (256 - 151) // 2))
+        array = np.asarray(canvas).astype(np.float32)[:, :, ::-1]  # RGB -> BGR
+        array = (array / 255.0 - 0.5) / 0.5
+        out = model.predict({"input": np.transpose(array, (2, 0, 1))[None]})
+        landmarks = np.asarray(out["landmarks"]).reshape(68, 2)
+        eye_l = landmarks[36:42].mean(axis=0)
+        eye_r = landmarks[42:48].mean(axis=0)
+        nose = landmarks[30]
+        mouth_l, mouth_r = landmarks[48], landmarks[54]
+        print(f"    hrffa landmarks range {landmarks.min():.3f}..{landmarks.max():.3f} "
+              f"eyeL {eye_l} eyeR {eye_r} nose {nose} mouth {mouth_l} {mouth_r}")
+        plausible = (
+            np.isfinite(landmarks).all()
+            and landmarks.min() > -0.25 and landmarks.max() < 1.25
+            and eye_l[1] < nose[1] < min(mouth_l[1], mouth_r[1])
+            and eye_l[0] < nose[0] < eye_r[0]
+            and abs(eye_r[0] - eye_l[0]) > 0.1)
+        if not plausible:
+            raise SystemExit("hrffa validation failed: implausible landmarks")
     elif name == "gpen_bfr_256":
         out = model.predict({"input": np.zeros((1, 3, 256, 256), dtype=np.float32)})
         output = np.asarray(out["output"])
@@ -890,6 +989,8 @@ def main() -> int:
          [("input", (1, 256, 256, 3))], ["output"], "float16"),
         ("gpen_bfr_256", prepare_gpen(extra_onnx["gpen_bfr_256.onnx"]),
          [("input", (1, 3, 256, 256))], ["output"], "float16"),
+        ("hrffa", prepare_hrffa(extra_onnx["hrffa.onnx"]),
+         [("input", (1, 3, 256, 256))], ["landmarks"], "float16"),
     ]
 
     lock_lines = []

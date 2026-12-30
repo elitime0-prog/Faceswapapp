@@ -46,7 +46,7 @@ struct ContentView: View {
         NavigationStack {
           ScrollView {
             VStack(spacing: 20) {
-                Text("Build 19")
+                Text("Build 20")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)

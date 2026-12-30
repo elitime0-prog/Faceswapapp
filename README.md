@@ -5,14 +5,19 @@ OpenCV + insightface face-swap pipeline to 100% on-device CoreML.
 No Python at runtime, no backend, no network calls, no third-party
 Swift packages. XcodeGen is used only to generate the Xcode project.
 
-Pipeline per frame (build 19): decode with AVAssetReader → detect face
-bbox + 5 keypoints with Apple Vision (SCRFD backup), One-Euro landmark
-smoothing → align to 256×256 with the arcface_128 template → XSeg
-occlusion mask on the original crop → swap with HyperSwap 1b at native
-256 using the source identity extrapolated away from the target
-identity (clearer new face) → GPEN-BFR-256 enhance (55-75% blend,
-motion-adaptive deblur, larger faces) → color/detail/mouth-occlusion
-pass → paste back with alpha = min(feathered ellipse, XSeg mask) →
+Pipeline per frame (build 20): decode with AVAssetReader → detect face
+bbox + 5 keypoints with Apple Vision (SCRFD backup, tracked selection,
+ROI retry around the predicted position) → HRFFA 68-point landmark
+refinement (derived 5 points lock the warp onto a moving head) →
+innovation clamp + One-Euro smoothing → align to 256×256 with the
+arcface_128 template → XSeg occlusion mask on the original crop
+(smoothstep remap so the face interior pastes fully opaque — no
+ghost original face showing through) → swap with HyperSwap 1b at
+native 256 using the source identity extrapolated away from the
+target identity (clearer new face) → GPEN-BFR-256 enhance (55-70%
+blend, smoothed weight, hysteresis gate) → color/detail/mouth-
+occlusion pass → paste back with alpha = min(feathered ellipse,
+XSeg mask) →
 re-encode with AVAssetWriter (H.264, high bitrate). Processing is
 checkpointed in 3-second segments with Resume after the app is
 killed. Build 19 dropped the inswapper_128 fallback model (~264MB)
@@ -20,7 +25,7 @@ after HyperSwap quality was confirmed on device; a HyperSwap failure
 now surfaces as a visible error instead of silent worse output.
 
 Edge cases: 0 faces in a frame → frame copied unchanged; more than
-1 face → only the largest is swapped; no face in the source image →
+1 face → the tracked face (nearest the predicted position) is swapped; no face in the source image →
 red error banner. If `hyperswap_1b_256.mlmodelc` is missing from the
 app bundle, the app runs in align-only mode (the aligned source face
 is pasted onto the target) so it still builds and runs.
@@ -58,7 +63,7 @@ script below.
 
 Licensing (personal, non-commercial use only): insightface buffalo_l
 and inswapper_128 are non-commercial research; HyperSwap is
-ResearchRAIL; XSeg is GPL-3.0; GPEN is non-commercial. Do not ship
+ResearchRAIL; XSeg is GPL-3.0; GPEN is non-commercial; HRFFA is MIT. Do not ship
 them in a commercial app. Implemented from the models' I/O contracts;
 no FaceFusion code is copied (OpenRAIL-AS).
 
