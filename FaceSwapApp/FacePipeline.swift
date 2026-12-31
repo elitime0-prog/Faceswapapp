@@ -491,7 +491,11 @@ final class FacePipeline {
                     AVVideoMaxKeyFrameIntervalKey: max(1, Int(fps.rounded()) * 2),
                     AVVideoMaxKeyFrameIntervalDurationKey: 2.0,
                     AVVideoAllowFrameReorderingKey: true,
-                    AVVideoProfileLevelKey: AVVideoProfileLevelH264High50,
+                    // HighAutoLevel, not a fixed level: AVFoundation
+                    // has no High50 constant (build 26 archive
+                    // failed on it); auto lets the encoder pick the
+                    // level the resolution/bitrate needs.
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                 ],
                 AVVideoColorPropertiesKey: [
                     AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
