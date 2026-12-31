@@ -5,18 +5,20 @@ OpenCV + insightface face-swap pipeline to 100% on-device CoreML.
 No Python at runtime, no backend, no network calls, no third-party
 Swift packages. XcodeGen is used only to generate the Xcode project.
 
-Pipeline per frame (build 20): decode with AVAssetReader → detect face
+Pipeline per frame (build 22): decode with AVAssetReader → detect face
 bbox + 5 keypoints with Apple Vision (SCRFD backup, tracked selection,
 ROI retry around the predicted position) → HRFFA 68-point landmark
 refinement (derived 5 points lock the warp onto a moving head) →
 innovation clamp + One-Euro smoothing → align to 256×256 with the
 arcface_128 template → XSeg occlusion mask on the original crop
-(smoothstep remap so the face interior pastes fully opaque — no
-ghost original face showing through) → swap with HyperSwap 1b at
+(smoothstep remap, central alpha floor, asymmetric temporal rule —
+strong occluder veto cuts fast, brief confidence dips cannot fade
+the face in/out) → swap with HyperSwap 1b at
 native 256 using the source identity extrapolated away from the
-target identity (clearer new face) → GPEN-BFR-256 enhance (55-70%
-blend, smoothed weight, hysteresis gate) → color/detail/mouth-
-occlusion pass → paste back with alpha = min(feathered ellipse,
+target identity (clearer new face) → GPEN-BFR-256 enhance (fixed 60%
+blend, faded size gate) → colour/detail/mouth-occlusion pass
+(colour stats exclude XSeg-vetoed pixels and are EMA-smoothed so
+a hand in frame cannot pump face brightness) → paste back with alpha = min(feathered ellipse,
 XSeg mask) →
 re-encode with AVAssetWriter (H.264, high bitrate). Processing is
 checkpointed in 3-second segments with Resume after the app is

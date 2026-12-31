@@ -89,20 +89,31 @@ struct SimilarityTransform {
     /// Least-squares similarity transform mapping `src` points onto `dst` points.
     static func estimate(src: [CGPoint], dst: [CGPoint]) -> SimilarityTransform {
         precondition(src.count == dst.count && !src.isEmpty)
-        let n = CGFloat(src.count)
-        let cs = CGPoint(x: src.reduce(0) { $0 + $1.x } / n,
-                         y: src.reduce(0) { $0 + $1.y } / n)
-        let cd = CGPoint(x: dst.reduce(0) { $0 + $1.x } / n,
-                         y: dst.reduce(0) { $0 + $1.y } / n)
+        // Build 22: mouth corners get low weight. They really move
+        // when talking/eating, and at full weight in the fit the
+        // warp scale breathed -1.5% to -3.7% with mouth opening —
+        // the crop zoom pulsed and the face phased blurry. Eyes and
+        // nose are rigid; let them set scale/rotation.
+        let weights: [CGFloat] = src.count == 5 ? [1, 1, 1, 0.3, 0.3]
+            : Array(repeating: 1, count: src.count)
+        let weightSum = weights.reduce(0, +)
+        var cs = CGPoint.zero
+        var cd = CGPoint.zero
+        for i in src.indices {
+            cs.x += src[i].x * weights[i]; cs.y += src[i].y * weights[i]
+            cd.x += dst[i].x * weights[i]; cd.y += dst[i].y * weights[i]
+        }
+        cs.x /= weightSum; cs.y /= weightSum
+        cd.x /= weightSum; cd.y /= weightSum
         var denom: CGFloat = 0
         var numA: CGFloat = 0
         var numB: CGFloat = 0
         for i in src.indices {
             let dx = src[i].x - cs.x, dy = src[i].y - cs.y
             let du = dst[i].x - cd.x, dv = dst[i].y - cd.y
-            denom += dx * dx + dy * dy
-            numA += dx * du + dy * dv
-            numB += dx * dv - dy * du
+            denom += weights[i] * (dx * dx + dy * dy)
+            numA += weights[i] * (dx * du + dy * dv)
+            numB += weights[i] * (dx * dv - dy * du)
         }
         let usable = denom > 0.0001 && denom.isFinite
         let a = usable ? numA / denom : 1
@@ -254,6 +265,7 @@ final class FacePipeline {
     /// Why the fallback engine ran, surfaced in the final status.
     private(set) var engineFallbackReason: String?
     private var previousOcclusionMask: [Float]?
+    private var occlusionLowCount: [UInt8]?
     // Build 19 motion/identity state.
     private var lastRawCenter: CGPoint?
     private var lastSmoothedCenter: CGPoint?
@@ -269,6 +281,14 @@ final class FacePipeline {
     private var lastSmoothedKeypoints: [CGPoint]?
     private var gpenWeightEMA: Float?
     private var gpenOn = false
+    private var gpenFade: Float = 0
+    // Build 22 anti-phasing state: colour-correction EMA (hand in
+    // frame must not pump face brightness), warp-scale slew state.
+    private var colorGainEMA: [Float]?
+    private var colorTargetMeanEMA: [Float]?
+    private var colorSwappedMeanEMA: [Float]?
+    private var skinLuminanceEMA: Float?
+    private var lastLogEyeDistance: Double?
     private var faceWidthEMA: CGFloat = 0
     var frameInterval: Double = 1.0 / 30.0
     private var keypointFilters = (0..<10).map { _ in OneEuroFilter() }
@@ -295,7 +315,7 @@ final class FacePipeline {
             if Self.modelBundled("gpen_bfr_256") { parts.append("GPEN enhance") }
             if Self.modelBundled("hrffa") { parts.append("68pt lock") }
             parts.append("identity boost")
-            parts.append("motion deblur")
+            parts.append("anti-phase")
             return parts.joined(separator: " + ")
         }
         return "no swap model bundled"
@@ -462,10 +482,21 @@ final class FacePipeline {
                     // Build 19: compression was a motion-blur suspect.
                     // Roughly double the bitrate, keyframe twice as
                     // often, High profile; bigger files are fine.
-                    AVVideoAverageBitRateKey: min(28_000_000, max(4_000_000, width * height * 12)),
+                    // Build 22: keyframe every 0.5s made quality
+                    // breathe at 2Hz (sharp keyframe, sagging P
+                    // frames) — one phasing suspect. 2s GOP at a
+                    // higher bitrate keeps quality steadier.
+                    AVVideoAverageBitRateKey: min(32_000_000, max(6_000_000, width * height * 16)),
                     AVVideoExpectedSourceFrameRateKey: Int(fps.rounded()),
-                    AVVideoMaxKeyFrameIntervalKey: max(1, Int(fps.rounded()) / 2),
-                    AVVideoProfileLevelKey: AVVideoProfileLevelH264High41,
+                    AVVideoMaxKeyFrameIntervalKey: max(1, Int(fps.rounded()) * 2),
+                    AVVideoMaxKeyFrameIntervalDurationKey: 2.0,
+                    AVVideoAllowFrameReorderingKey: true,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264High50,
+                ],
+                AVVideoColorPropertiesKey: [
+                    AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
                 ],
             ])
             writerInput.expectsMediaDataInRealTime = false
@@ -781,6 +812,36 @@ final class FacePipeline {
             y: bboxFilters[1].filter(Double(face.bbox.minY), dt: frameInterval),
             width: bboxFilters[2].filter(Double(face.bbox.width), dt: frameInterval),
             height: bboxFilters[3].filter(Double(face.bbox.height), dt: frameInterval))
+        // Warp-scale slew limit (build 22): keypoint noise and
+        // expression changed crop zoom frame to frame (blur
+        // pulsing). Eye distance may only change 0.6%/frame
+        // (~18%/s, plenty for leaning in); excess is scaled out
+        // around the keypoint centroid.
+        if keypoints.count == 5 {
+            let eyeDistance = hypot(keypoints[1].x - keypoints[0].x,
+                                    keypoints[1].y - keypoints[0].y)
+            if eyeDistance > 4 {
+                let logDistance = log(Double(eyeDistance))
+                if let lastLogEyeDistance {
+                    let clamped = min(max(logDistance,
+                                          lastLogEyeDistance - 0.006),
+                                      lastLogEyeDistance + 0.006)
+                    if abs(clamped - logDistance) > 0.0001 {
+                        let factor = CGFloat(exp(clamped - logDistance))
+                        let centroid = CGPoint(
+                            x: keypoints.reduce(0) { $0 + $1.x } / 5,
+                            y: keypoints.reduce(0) { $0 + $1.y } / 5)
+                        keypoints = keypoints.map {
+                            CGPoint(x: centroid.x + ($0.x - centroid.x) * factor,
+                                    y: centroid.y + ($0.y - centroid.y) * factor)
+                        }
+                    }
+                    self.lastLogEyeDistance = clamped
+                } else {
+                    lastLogEyeDistance = logDistance
+                }
+            }
+        }
         let smoothedCenter = CGPoint(x: bbox.midX, y: bbox.midY)
         if let lastSmoothedCenter {
             faceVelocity = CGVector(
@@ -810,12 +871,18 @@ final class FacePipeline {
         for i in keypointFilters.indices { keypointFilters[i].reset() }
         for i in bboxFilters.indices { bboxFilters[i].reset() }
         previousOcclusionMask = nil
+        occlusionLowCount = nil
         lastRawCenter = nil
         lastSmoothedCenter = nil
         lastSmoothedKeypoints = nil
         faceVelocity = CGVector(dx: 0, dy: 0)
         motionFactor = 0
         suspectFrames = 0
+        lastLogEyeDistance = nil
+        colorGainEMA = nil
+        colorTargetMeanEMA = nil
+        colorSwappedMeanEMA = nil
+        skinLuminanceEMA = nil
     }
 
     private func processFrame(_ frame: CVPixelBuffer,
@@ -979,15 +1046,14 @@ final class FacePipeline {
             : faceWidthEMA * 0.8 + faceWidth * 0.2
         if faceWidthEMA > 130 { gpenOn = true }
         if faceWidthEMA < 110 { gpenOn = false }
-        if !gpenDisabled, gpenOn, Self.modelBundled("gpen_bfr_256") {
+        // Build 22: GPEN weight is FIXED and the on/off gate fades
+        // over ~20 frames. Build 21 drove GPEN+unsharp+detail all
+        // from motionFactor, so sharpness pumped in phase with
+        // motion, and the size gate toggled 0.6 weight in one frame.
+        gpenFade = min(1, max(0, gpenFade + (gpenOn ? 0.05 : -0.05)))
+        if !gpenDisabled, gpenFade > 0.01, Self.modelBundled("gpen_bfr_256") {
             if let enhanced = try? gpenEnhance(values: values) {
-                // GPEN is the strongest deblur lever (build 19 local
-                // test: motion sharpness 0.020 -> 0.029 at 70%
-                // blend). Cap at 0.70 and EMA the weight so the
-                // enhancement strength cannot flicker frame to frame.
-                let targetWeight = Float(0.55 + 0.15 * motionFactor)
-                let weight = (gpenWeightEMA ?? targetWeight) * 0.7
-                    + targetWeight * 0.3
+                let weight = 0.60 * gpenFade
                 gpenWeightEMA = weight
                 values = Self.blendEnhancer(swapped: values, enhanced: enhanced,
                                             size: 256, weight: weight)
@@ -999,10 +1065,15 @@ final class FacePipeline {
         // features (and blurred detail when moving), so it is cut
         // hard; unsharp rises with motion instead. Mouth-occlusion
         // preservation inside enhance() still applies.
-        let enhanced = Self.enhance(swapped: values, alignedTarget: aligned256, size: 256,
-                                    colorBlend: 0.45,
-                                    detailStrength: Float(0.12 - 0.07 * motionFactor),
-                                    unsharpStrength: Float(0.35 + 0.30 * motionFactor))
+        // Fixed detail/unsharp (build 22): motion-driven strengths
+        // pumped sharpness frame to frame. Colour stats exclude
+        // XSeg-vetoed pixels and are EMA-smoothed inside enhance().
+        let enhanced = enhance(swapped: values, alignedTarget: aligned256, size: 256,
+                               colorBlend: 0.45,
+                               detailStrength: 0.07,
+                               unsharpStrength: 0.45,
+                               occlusionMask: mask,
+                               mouthCenterYFraction: 0.72)
         return (Self.pixelBuffer(fromPlanarRGB: enhanced, size: 256), mask)
     }
 
@@ -1067,28 +1138,104 @@ final class FacePipeline {
                 return nil
             }
             mask = Array(mask.prefix(256 * 256))
-            mask = Self.boxBlurSingleChannel(mask, size: 256, radius: 3, passes: 1)
-            // Build 20 ghost fix: the old remap (clip [0.5,1], x2)
-            // left paste alpha < 1 wherever raw XSeg < 1.0 — raw
-            // 0.85 over the face interior meant 30% of the ORIGINAL
-            // face showing through the swap: Eli's "multiple faces".
-            // smoothstep(0.35, 0.65) makes raw >= 0.65 fully opaque
-            // and raw <= 0.35 a full veto, with the transition only
-            // at genuine occluder edges.
-            mask = mask.map { raw in
+            let rawBlur = Self.boxBlurSingleChannel(mask, size: 256,
+                                                    radius: 3, passes: 1)
+            // Build 20 ghost fix: smoothstep(0.35, 0.65) makes raw
+            // >= 0.65 fully opaque and raw <= 0.35 a full veto.
+            mask = rawBlur.map { raw in
                 let t = min(1, max(0, (raw - 0.35) / 0.30))
                 return t * t * (3 - 2 * t)
             }
-            if let previous = previousOcclusionMask, previous.count == mask.count {
-                // Hysteresis only on the occluder side: a new
-                // occluder cuts immediately and re-opens gradually,
-                // but a pixel the model now calls face (alpha 1)
-                // becomes opaque at once — the stored mask is in
-                // aligned-crop coordinates, so during motion a stale
-                // low region otherwise trails ghost alpha across
-                // the interior for several frames.
-                for i in mask.indices where mask[i] < 1 {
-                    mask[i] = min(mask[i], previous[i] + 0.4)
+            // Build 22 anti-phasing mask (prototype-tuned,
+            // build22_mask_proto.py). Build 21 cut alpha instantly
+            // on any dip: a raw confidence dip to 0.2-0.35 near a
+            // hand mapped to alpha 0, fading the whole face out
+            // and back — Eli's phasing. Classify on the RAW value:
+            // strong occluder (raw <= 0.15 with spatial support)
+            // vetoes immediately; an uncertain dip is held by a
+            // central alpha floor + slow drop limit, and only a
+            // SUSTAINED low (persistence fuse) is treated as a
+            // real intermediate occluder.
+            let strongIndicator: [Float] = rawBlur.map { $0 <= 0.15 ? 1 : 0 }
+            let support = Self.boxBlurSingleChannel(strongIndicator,
+                                                    size: 256, radius: 3,
+                                                    passes: 1)
+            let strong: [Bool] = zip(strongIndicator, support).map {
+                $0.0 > 0 && $0.1 >= 0.30
+            }
+            let strongFloat: [Float] = strong.map { $0 ? 1 : 0 }
+            let strongDilated = Self.boxBlurSingleChannel(strongFloat,
+                                                          size: 256, radius: 3,
+                                                          passes: 1)
+            let nearStrong = Self.boxBlurSingleChannel(strongFloat,
+                                                       size: 256, radius: 8,
+                                                       passes: 1)
+            if occlusionLowCount == nil
+                || occlusionLowCount!.count != mask.count {
+                occlusionLowCount = [UInt8](repeating: 0, count: mask.count)
+            }
+            var interiorCount: Float = 0
+            var interiorLow: Float = 0
+            var interiorStrong: Float = 0
+            for y in 0..<256 {
+                let ny = (Float(y) - 128) / (256 * 0.44)
+                for x in 0..<256 {
+                    let index = y * 256 + x
+                    if rawBlur[index] < 0.55 {
+                        occlusionLowCount![index] = min(
+                            12, occlusionLowCount![index] + 1)
+                    } else {
+                        occlusionLowCount![index] = 0
+                    }
+                    let nx = (Float(x) - 128) / (256 * 0.38)
+                    if nx * nx + ny * ny < 0.70 * 0.70 {
+                        interiorCount += 1
+                        if rawBlur[index] < 0.55 { interiorLow += 1 }
+                        if strong[index] { interiorStrong += 1 }
+                    }
+                }
+            }
+            // Broad confidence loss (most of the interior low, almost
+            // nothing strong) gets a longer fuse than a local occluder.
+            let broadDip = interiorCount > 0
+                && interiorLow / interiorCount > 0.70
+                && interiorStrong / interiorCount < 0.03
+            let persist: UInt8 = broadDip ? 6 : 4
+            for y in 0..<256 {
+                let ny = (Float(y) - 128) / (256 * 0.44)
+                for x in 0..<256 {
+                    let index = y * 256 + x
+                    let escalated = occlusionLowCount![index] >= persist
+                    if nearStrong[index] <= 0, !escalated {
+                        let nx = (Float(x) - 128) / (256 * 0.38)
+                        let r = sqrt(nx * nx + ny * ny)
+                        let taper = min(1, max(0, (0.86 - r) / 0.14))
+                        let floor = 0.94 * taper * taper * (3 - 2 * taper)
+                        mask[index] = max(mask[index], floor)
+                    }
+                    if strongDilated[index] > 0 {
+                        mask[index] = 0
+                    }
+                }
+            }
+            if let previous = previousOcclusionMask,
+               previous.count == mask.count {
+                for i in mask.indices {
+                    let escalated = occlusionLowCount![i] >= persist
+                    let dropLimit: Float = escalated ? 0.50
+                        : (nearStrong[i] > 0 ? 0.40 : 0.08)
+                    if mask[i] < previous[i] - dropLimit {
+                        mask[i] = previous[i] - dropLimit
+                    }
+                    // Re-open capped, except a confident face
+                    // (raw >= 0.80) snaps back so no trailing ghost
+                    // band follows a departing hand.
+                    if rawBlur[i] < 0.80, mask[i] > previous[i] + 0.45 {
+                        mask[i] = previous[i] + 0.45
+                    }
+                    if strongDilated[i] > 0 {
+                        mask[i] = 0
+                    }
                 }
             }
             previousOcclusionMask = mask
@@ -1274,6 +1421,27 @@ final class FacePipeline {
             current = blurred
         }
         return current
+    }
+
+    /// Min filter (erosion of alpha): expands the occlusion veto
+    /// by `radius` px so the mask edge sits inside the occluder.
+    private static func minFilterSingleChannel(_ values: [Float], size: Int,
+                                               radius: Int) -> [Float] {
+        var result = values
+        for y in 0..<size {
+            for x in 0..<size {
+                var minimum = values[y * size + x]
+                for dy in -radius...radius {
+                    let sy = min(size - 1, max(0, y + dy))
+                    for dx in -radius...radius {
+                        let sx = min(size - 1, max(0, x + dx))
+                        minimum = min(minimum, values[sy * size + sx])
+                    }
+                }
+                result[y * size + x] = minimum
+            }
+        }
+        return result
     }
 
     // MARK: - Detection (Apple Vision first, SCRFD backup, manual last resort)
@@ -1734,7 +1902,7 @@ final class FacePipeline {
                     }
                 }
             }
-            let enhanced = Self.enhance(swapped: values, alignedTarget: aligned, size: 256)
+            let enhanced = enhance(swapped: values, alignedTarget: aligned, size: 256)
             return Self.pixelBuffer(fromPlanarRGB: enhanced, size: 256)
         }
         // Flip TTA: swap the aligned face and its mirror, flip the
@@ -1755,7 +1923,7 @@ final class FacePipeline {
                 }
             }
         }
-        let enhanced = Self.enhance(swapped: values, alignedTarget: aligned, size: 128)
+        let enhanced = enhance(swapped: values, alignedTarget: aligned, size: 128)
         return Self.pixelBuffer(fromPlanarRGB: enhanced, size: 128)
     }
 
@@ -1791,24 +1959,56 @@ final class FacePipeline {
     ///    (skin texture, pores, expression lines) back onto the swap.
     /// 3. Unsharp mask on the swap itself.
     /// All in 0...1 planar RGB.
-    private static func enhance(swapped: [Float],
-                                alignedTarget: CVPixelBuffer,
-                                size: Int,
-                                colorBlend: Float = 0.7,
-                                detailStrength: Float = 0.55,
-                                unsharpStrength: Float = 0.9) -> [Float] {
+    private func enhance(swapped: [Float],
+                         alignedTarget: CVPixelBuffer,
+                         size: Int,
+                         colorBlend: Float = 0.7,
+                         detailStrength: Float = 0.55,
+                         unsharpStrength: Float = 0.9,
+                         occlusionMask: [Float]? = nil,
+                         mouthCenterYFraction: Float = 0.82) -> [Float] {
         let plane = size * size
         guard swapped.count >= 3 * plane,
-              let target = planarRGB(from: alignedTarget, size: size) else {
+              let target = Self.planarRGB(from: alignedTarget, size: size) else {
             return swapped
         }
         var result = swapped
 
-        // Central ellipse mask weights for color statistics.
+        // Central ellipse weights for colour statistics, multiplied
+        // by XSeg alpha (build 22): a hand/object in front of the
+        // face used to contaminate the stats and pump the whole
+        // face's brightness/hue in and out as it moved — a main
+        // phasing cause. Vetoed pixels no longer count.
         func maskWeight(x: Int, y: Int) -> Float {
             let nx = (Float(x) - Float(size) / 2) / (Float(size) * 0.38)
             let ny = (Float(y) - Float(size) / 2) / (Float(size) * 0.44)
-            return nx * nx + ny * ny < 1 ? 1 : 0
+            guard nx * nx + ny * ny < 1 else { return 0 }
+            if let occlusionMask, occlusionMask.count >= plane {
+                return occlusionMask[y * size + x]
+            }
+            return 1
+        }
+        // Occluded fraction of the ellipse: freeze colour EMA
+        // updates while a hand covers much of the face.
+        var ellipsePixels: Float = 0
+        var visiblePixels: Float = 0
+        for y in 0..<size {
+            for x in 0..<size {
+                let nx = (Float(x) - Float(size) / 2) / (Float(size) * 0.38)
+                let ny = (Float(y) - Float(size) / 2) / (Float(size) * 0.44)
+                if nx * nx + ny * ny < 1 {
+                    ellipsePixels += 1
+                    visiblePixels += maskWeight(x: x, y: y)
+                }
+            }
+        }
+        let occludedFraction = ellipsePixels > 0
+            ? 1 - visiblePixels / ellipsePixels : 0
+        let freezeColor = occludedFraction > 0.12
+        if colorGainEMA == nil {
+            colorGainEMA = [1, 1, 1]
+            colorTargetMeanEMA = [0, 0, 0]
+            colorSwappedMeanEMA = [0, 0, 0]
         }
         for channel in 0..<3 {
             var weightSum: Float = 0
@@ -1840,17 +2040,37 @@ final class FacePipeline {
             }
             let swappedStd = sqrt(swappedVar / weightSum)
             let targetStd = sqrt(targetVar / weightSum)
-            let gain = swappedStd > 0.001
-                ? min(1.3, max(0.7, targetStd / swappedStd)) : 1
+            var gain = swappedStd > 0.001
+                ? min(1.15, max(0.88, targetStd / swappedStd)) : 1
+            // EMA + slew-limit every colour parameter (build 22):
+            // recomputing from scratch each frame let expression,
+            // head turns and occluders pulse brightness/contrast.
+            if !freezeColor {
+                let alpha: Float = 0.08
+                colorGainEMA![channel] += (gain - colorGainEMA![channel]) * alpha
+                colorTargetMeanEMA![channel] +=
+                    (targetMean - colorTargetMeanEMA![channel]) * alpha
+                colorSwappedMeanEMA![channel] +=
+                    (swappedMean - colorSwappedMeanEMA![channel]) * alpha
+            }
+            if colorTargetMeanEMA![channel] == 0 && freezeColor {
+                colorTargetMeanEMA![channel] = targetMean
+                colorSwappedMeanEMA![channel] = swappedMean
+                colorGainEMA![channel] = gain
+            }
+            gain = colorGainEMA![channel]
+            let smoothedTargetMean = colorTargetMeanEMA![channel]
+            let smoothedSwappedMean = colorSwappedMeanEMA![channel]
             // Blend the correction partially so identity color is not erased.
             for index in (channel * plane)..<((channel + 1) * plane) {
-                let corrected = (result[index] - swappedMean) * gain + targetMean
+                let corrected = (result[index] - smoothedSwappedMean) * gain
+                    + smoothedTargetMean
                 result[index] = result[index] * (1 - colorBlend) + corrected * colorBlend
             }
         }
 
-        let blurredSwapped = boxBlur(result, size: size, radius: 2)
-        let blurredTarget = boxBlur(target, size: size, radius: 2)
+        let blurredSwapped = Self.boxBlur(result, size: size, radius: 2)
+        let blurredTarget = Self.boxBlur(target, size: size, radius: 2)
         for index in result.indices {
             let unsharp = (result[index] - blurredSwapped[index]) * unsharpStrength
             let detail = (target[index] - blurredTarget[index]) * detailStrength
@@ -1868,16 +2088,26 @@ final class FacePipeline {
         for y in 0..<size {
             for x in 0..<size where maskWeight(x: x, y: y) > 0 {
                 let index = y * size + x
-                skinLuminance += 0.299 * target[index]
+                let weight = maskWeight(x: x, y: y)
+                skinLuminance += (0.299 * target[index]
                     + 0.587 * target[plane + index]
-                    + 0.114 * target[2 * plane + index]
-                skinCount += 1
+                    + 0.114 * target[2 * plane + index]) * weight
+                skinCount += weight
             }
         }
         if skinCount > 0 {
             skinLuminance /= skinCount
+            // EMA the skin reference so the mouth-preserve
+            // threshold cannot flip as occluders move (build 22).
+            if let previousSkin = skinLuminanceEMA, !freezeColor {
+                skinLuminance = previousSkin * 0.92 + skinLuminance * 0.08
+            }
+            skinLuminanceEMA = skinLuminance
             let mouthCenterX = Float(size) * 0.5
-            let mouthCenterY = Float(size) * 0.82
+            // Build 22: arcface_128 mouth sits at y=0.72 of the
+            // crop, not 0.82 (that was the 112 template — preserve
+            // was landing on the chin and flipping there).
+            let mouthCenterY = Float(size) * mouthCenterYFraction
             let mouthRadiusX = Float(size) * 0.17
             let mouthRadiusY = Float(size) * 0.11
             for y in 0..<size {
@@ -1890,12 +2120,20 @@ final class FacePipeline {
                     let luminance = 0.299 * target[index]
                         + 0.587 * target[plane + index]
                         + 0.114 * target[2 * plane + index]
-                    // Dark interior or strongly saturated occluder.
+                    // Dark interior or saturated occluder, with
+                    // SOFT ramps (build 22): the old hard threshold
+                    // flipped pixels 0 <-> 0.88 original weight in
+                    // one frame as luminance crossed the line.
                     let maxChannel = max(target[index], target[plane + index], target[2 * plane + index])
                     let minChannel = min(target[index], target[plane + index], target[2 * plane + index])
-                    let saturated = maxChannel - minChannel > 0.35
-                    guard luminance < skinLuminance * 0.55 || saturated else { continue }
-                    let weight = min(1, max(0, (1 - sqrt(r2)) / 0.35)) * 0.88
+                    let ratio = skinLuminance > 0.001
+                        ? luminance / skinLuminance : 1
+                    let darkT = min(1, max(0, (0.65 - ratio) / 0.20))
+                    let satT = min(1, max(0, ((maxChannel - minChannel) - 0.25) / 0.20))
+                    let preserve = max(darkT * darkT * (3 - 2 * darkT),
+                                       satT * satT * (3 - 2 * satT))
+                    guard preserve > 0.01 else { continue }
+                    let weight = min(1, max(0, (1 - sqrt(r2)) / 0.35)) * 0.75 * preserve
                     for channel in 0..<3 {
                         let channelIndex = channel * plane + index
                         result[channelIndex] = result[channelIndex] * (1 - weight)
